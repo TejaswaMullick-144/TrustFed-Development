@@ -132,7 +132,8 @@ class SecAggConfig:
     update with deterministic pairwise masks (derived from a shared secret the
     server does not know) plus an optional zero-sum self-mask.  The server
     aggregates masked tensors; pairwise masks cancel exactly for surviving
-    clients and precomputed recovery shares compensate for clients that drop.
+    clients, and dropped peers are recovered in a second phase from
+    mask-cancellation shares limited to those dropped clients.
     """
 
     # Master switch (SECAGG_ENABLED=1)
@@ -173,7 +174,8 @@ class ServerConfig:
     # Directory for model checkpoint (.pt) files
     checkpoint_dir: str = os.environ.get("CHECKPOINT_DIR", "checkpoints")
 
-    # API shared secret for client authentication
+    # API shared secret for client authentication.  Override this in every
+    # real deployment; empty/whitespace values are rejected by verify_auth().
     api_secret: str = os.environ.get("FL_API_SECRET", "trustfed-secret-2024")
 
     # Whether to reload FastAPI on code changes (dev mode)

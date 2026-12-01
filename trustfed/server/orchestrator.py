@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hmac
 import io
 import logging
 import math
@@ -280,8 +281,30 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 def verify_auth(x_api_key: str = Header(...)) -> None:
-    """Validate the shared API secret."""
-    if x_api_key != SERVER_CONFIG.api_secret:
+    """
+    Validate the shared API secret in constant time.
+
+    Empty or whitespace-only supplied keys are rejected.  A missing or
+    whitespace-only configured ``FL_API_SECRET`` also fails closed rather than
+    accepting an empty key.
+    """
+    supplied = x_api_key or ""
+    configured = SERVER_CONFIG.api_secret or ""
+
+    if not configured.strip():
+        logger.error(
+            "Authentication is enabled but FL_API_SECRET is empty/whitespace; "
+            "rejecting all requests."
+        )
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    if not supplied.strip():
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    # ``compare_digest`` avoids leaking how many leading bytes matched.
+    if not hmac.compare_digest(
+        supplied.encode("utf-8"), configured.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -304,8 +327,9 @@ class UpdateRequest(BaseModel):
     epsilon_spent: Optional[float] = 0.0
 
     # Secure Aggregation metadata.  ``state_dict_b64`` contains the masked,
-    # sample-weighted state dict; ``secagg_b64`` contains the recovery shares
-    # (and participant/session identifiers) serialised with torch.save.
+    # sample-weighted state dict; ``secagg_b64`` contains the participant and
+    # session identifiers serialised with torch.save.  Mask-cancellation shares
+    # for dropped peers are sent separately to /model/secagg/recovery.
     secagg_masked: bool = False
     secagg_b64: Optional[str] = None
 

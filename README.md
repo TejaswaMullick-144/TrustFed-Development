@@ -3,7 +3,7 @@
 
 TrustFed is a modular, decoupled **Federated Learning (FL) framework** that enables decentralized financial institutions (banks) to collaboratively train a PyTorch fraud-detection model **without sharing raw transaction data**. Privacy is implemented as **client-side DP-SGD** (per-example gradient clipping, calibrated Gaussian noise, Poisson batch sampling, and an Opacus RDP privacy accountant) applied on each client node before any update leaves the institution.
 
-> **Scope note:** TrustFed is a research/teaching prototype. It does **not** implement Secure Aggregation, TLS, or a hardened production deployment. See [Threat Model & Limitations](#threat-model--limitations) for what the current privacy guarantee does and does not cover.
+> **Scope note:** TrustFed is a research/teaching prototype. Pairwise-masking **Secure Aggregation (SecAgg)** is implemented behind `SECAGG_ENABLED`, but the reference deployment still has no TLS and is not hardened for production. See [Threat Model & Limitations](#threat-model--limitations) for what SecAgg hides from the honest-but-curious aggregator and what remains out of scope.
 
 ---
 
@@ -16,12 +16,13 @@ TrustFed is a modular, decoupled **Federated Learning (FL) framework** that enab
 │   ┌──────────┐   register/fetch   ┌──────────────────────────┐   │
 │   │  Bank A  │ ──────────────────▶│                          │   │
 │   │  (Node)  │ ◀────────────────── │   FastAPI Orchestrator   │   │
-│   └──────────┘   DP update upload  │                          │   │
+│   └──────────┘   DP + masked update │                          │   │
 │                                    │  • Weighted FedAvg       │   │
-│   ┌──────────┐                     │  • Straggler Watchdog    │   │
-│   │  Bank B  │ ◀──────────────────▶│  • SQLite Persistence    │   │
-│   │  (Node)  │                     │  • .pt Checkpointing     │   │
-│   └──────────┘                     │  • REST + Export API     │   │
+│   ┌──────────┐                     │  • Pairwise-mask SecAgg  │   │
+│   │  Bank B  │ ◀──────────────────▶│  • Straggler Watchdog    │   │
+│   │  (Node)  │                     │  • SQLite Persistence    │   │
+│   └──────────┘                     │  • .pt Checkpointing     │   │
+│                                    │  • REST + Export API     │   │
 │                                    └──────────────────────────┘   │
 │   ┌──────────┐                              │                      │
 │   │  Bank C  │ ◀────────────────────────────┘                     │
@@ -36,6 +37,17 @@ TrustFed is a modular, decoupled **Federated Learning (FL) framework** that enab
 └────────────────────────────────────────────────────────────────────┘
 ```
 
+### Secure Aggregation (optional, `SECAGG_ENABLED=1`)
+
+When enabled, each client masks its sample-weighted update before upload and the orchestrator only ever sees masked tensors:
+
+1. **Masking.** Client `i` derives pairwise masks `m_ij` with every other round participant from `SECAGG_SHARED_SECRET` (plus an optional zero-sum self-mask `r_i`). It uploads `n_i·x_i + Σ m_ij + r_i`; individual updates are no longer visible to the server.
+2. **Aggregation.** With all clients present, `+m_ij` and `-m_ji` cancel, self-masks sum to zero, and the server recovers `Σ n_i·x_i` then divides by `Σ n_i` for weighted FedAvg.
+3. **Two-phase dropout recovery.** If clients miss the round deadline, the server pauses aggregation and advertises the dropped set and surviving clients via `/session/status`. Survivors submit **mask-cancellation shares for the dropped peers only** through `POST /model/secagg/recovery`; masks shared among survivors remain secret. Aggregation resumes once every survivor has contributed, or the session fails cleanly after the recovery timeout.
+4. **Backward compatibility.** With `SECAGG_ENABLED=0` (the default), the original plaintext update path and plain FedAvg aggregation are unchanged.
+
+> SecAgg hides individual updates from an honest-but-curious aggregator, but it is **not** a complete production protocol: the shared secret is bootstrapped out-of-band, there is no per-pair key agreement or verifiable secret sharing, and an actively malicious server can still manipulate/deny the protocol. See [Threat Model & Limitations](#threat-model--limitations).
+
 ---
 
 ## Project Structure
@@ -43,10 +55,11 @@ TrustFed is a modular, decoupled **Federated Learning (FL) framework** that enab
 ```
 minor project/
 ├── trustfed/
-│   ├── config.py                   # Centralised configuration (FL, DP, Data, Server)
+│   ├── config.py                   # Centralised configuration (FL, DP, SecAgg, Data, Server)
 │   ├── models/fraud_net.py         # BatchNorm/ReLU/Dropout MLP for tabular fraud classification
 │   ├── data/partitioner.py         # Non-IID Dirichlet partitioner + Dataset class
 │   ├── privacy/dp_engine.py        # Per-sample clipping, Gaussian noise, Opacus RDP accounting
+│   ├── privacy/secagg.py           # Pairwise masks, zero-sum self-masks, dropout recovery
 │   ├── client/
 │   │   ├── node.py                 # ClientNode engine (register → fetch → train → DP → upload)
 │   │   └── run_client.py           # CLI runner (supports --drop-after-round for dropout demos)
@@ -184,11 +197,13 @@ TrustFed is a **research and teaching prototype**. The guarantee below is only m
 | Component | Assumed trust | Notes |
 |---|---|---|
 | **Bank / client node** | Trusted to enforce its own local data boundary and run the DP code correctly | A compromised client device can read raw records, skip clipping/noise, or poison its update. DP cannot protect data from the device that already holds it. |
-| **Central orchestrator** | **Honest-but-curious** | It follows the protocol but may inspect everything it receives: individual client updates, client IDs, sample counts, timings, and evaluation metrics. It does **not** see raw transactions. |
-| **Network** | **Untrusted** | Calls use a shared `X-API-Key` header, but the reference deployment runs over **plain HTTP**; there is no TLS and no transport encryption. |
-| **Other clients** | Semi-honest / not trusted with raw data | Clients only exchange model updates through the orchestrator. |
+| **Central orchestrator** | **Honest-but-curious** | Follows the protocol but may inspect message metadata, participant lists, sample counts, timings, evaluation metrics, and checkpoint data. With `SECAGG_ENABLED=1` it receives only masked updates and dropped-peer recovery shares; with SecAgg disabled it sees each client's individual update. |
+| **Network** | **Untrusted** | Calls use a shared `X-API-Key` header, but the reference deployment runs over **plain HTTP**; there is no TLS or transport encryption. |
+| **Other clients** | Semi-honest / not trusted with raw data | Clients only exchange model updates (masked under SecAgg) through the orchestrator. |
 
-**No Secure Aggregation is implemented.** The server therefore sees each client's individual (noised) update *before* FedAvg. DP limits what can be inferred from those updates, but it does not hide their existence, size, or timing.
+**Secure Aggregation is optional and disabled by default.** When `SECAGG_ENABLED=1`, the server does **not** see individual model updates: clients upload sample-weighted pairwise-masked tensors, masks cancel across survivors, and the server only recovers the aggregate. It still sees participant identities, sample counts, timing, dropped-client status, and (only for clients that actually dropped) mask-cancellation shares. With `SECAGG_ENABLED=0`, the server sees each client's individual noise-protected update before FedAvg, as in the original design.
+
+**SecAgg bootstrap caveat:** all clients share a configured `SECAGG_SHARED_SECRET` and derive pairwise mask streams from it. The server does not know this secret, but the secret must be distributed out-of-band and rotated. This is a prototype simplification, not authenticated per-pair key agreement or verifiable secret sharing.
 
 ### 2. What the privacy guarantee covers
 
@@ -203,25 +218,66 @@ Under the honest-but-curious-server assumption, this bounds what an adversary ca
 
 The accounting is only valid if the DP-SGD implementation is used as intended (Poisson sampling, correct sampling rate, clipping before noise, and no batch normalization statistics that couple examples). The model uses `BatchNorm1d`; `DPEngine.prepare_model` freezes it in evaluation mode so per-example gradients are well defined.
 
+**SecAgg is orthogonal to DP.** DP-SGD bounds what can be inferred from released values; SecAgg hides the individual masked update from the server during aggregation. With `SECAGG_ENABLED=1`, the server sees only the aggregate (and dropped-peer mask shares), so it cannot run per-client gradient-inversion or update-inspection attacks. DP still matters because the aggregate itself is released and may be trained on sensitive records over many rounds.
+
 ### 3. What it does **not** protect against
 
-- **A compromised client device or insider.** Anyone who can read the bank's raw records or modify the training loop is outside the DP threat model.
-- **A malicious (not merely curious) aggregator.** The server can drop updates, reorder clients, return a poisoned global model, or deny service. DP does not provide integrity or availability.
-- **Side-channel and metadata leakage.** Update size, submission timing, round participation, client IDs, and dropped-client status are visible. Traffic analysis is not addressed.
-- **Unencrypted transport.** The default deployment is plain HTTP with a static API key; an on-path attacker can read or modify updates. Deploy behind TLS and rotate credentials for any real use.
+- **A compromised client device or insider.** Anyone who can read the bank's raw records, steal `SECAGG_SHARED_SECRET`, or modify the training loop is outside the DP/SecAgg threat model.
+- **A malicious (not merely curious) aggregator.** The server can drop or reorder updates, return a poisoned global model, or deny service. SecAgg does not provide input validation, verifiable aggregation, integrity, or availability; a malicious server can also deviate from the masking protocol.
+- **A leaked or weak `SECAGG_SHARED_SECRET`.** Anyone holding the shared secret can derive the pairwise masks and recover individual updates. There is no per-pair authenticated key agreement or forward secrecy in this prototype.
+- **Side-channel and metadata leakage.** Update size, submission timing, round participation, client IDs, dropped-client status, and recovery requests remain visible. Traffic analysis is not addressed.
+- **Unencrypted transport.** The default deployment is plain HTTP with a static API key; an on-path attacker can read or modify updates or recovery shares. Deploy behind TLS and rotate credentials for any real use.
 - **Unbounded repeated queries.** The $(\varepsilon, \delta)$ guarantee degrades with more rounds/steps. Very large $\varepsilon$ (or small $\delta$ reported without careful accounting) provides weak practical protection.
 - **Model misuse or memorisation outside the DP release.** Downstream copies, logs, or exported checkpoints are not automatically protected once released.
-- **Formal verification.** The accountant follows Opacus' RDP implementation and the configured sampling assumptions; this repository does not include an independent privacy audit.
+- **Formal verification.** The accountant follows Opacus' RDP implementation and the configured sampling assumptions; this repository does not include an independent privacy or SecAgg audit.
 
 ### 4. Known limitations
 
 - **Synthetic / tabular data scale.** Benchmarks use generated tabular transactions (`generate_synthetic_transactions`, optionally cached as Parquet), not production bank data. Dataset size, feature count, and fraud ratio are small enough for CPU runs.
 - **Simulated multi-client orchestration.** `compare_baselines.py` runs clients sequentially in one process; the FastAPI orchestrator coordinates separate client processes but is still a local demo, not a real cross-institution deployment.
-- **Honest-but-curious server visibility.** As noted above, individual noisy updates are visible before aggregation; Secure Aggregation is not implemented.
+- **Server visibility depends on configuration.** With `SECAGG_ENABLED=1`, individual updates are hidden from the honest-but-curious server, but metadata and dropped-peer recovery shares remain visible. With SecAgg disabled, the server sees each individual noise-protected update before aggregation.
+- **SecAgg bootstrap and recovery assumptions.** Pairwise masks are derived from one shared client-side secret. There is no per-pair key agreement, no verifiable secret sharing, and no protection if the secret is leaked. Dropout recovery assumes at least two surviving clients and that survivors honestly submit the requested shares.
 - **Checkpoint metadata is plaintext.** Model weights are saved with `torch.load(..., weights_only=True)` and metadata is written to a JSON sidecar; neither is encrypted at rest.
-- **Static shared API key.** The reference server uses one API key for all clients; there is no per-client authentication, authorization, or key rotation.
+- **Static shared API key.** The reference server uses one API key for all clients; there is no per-client authentication, authorization, or key rotation. Empty/whitespace API keys are rejected by the server.
 - **DP hyperparameters are static defaults.** $\sigma$, $C$, and $\delta$ come from configuration/environment variables; they are not tuned per dataset or audited automatically.
 - **Benchmark randomness.** Multi-seed runs reduce variance in reported metrics, but the default 3 seeds are a demonstration, not a statistical guarantee.
+
+---
+
+## Production Deployment (TLS & Key Management)
+
+The reference server binds to `127.0.0.1:8000` over plain HTTP and reads a shared API key from `FL_API_SECRET`. For any real deployment:
+
+1. **Terminate TLS in front of the orchestrator.** Prefer a reverse proxy (Caddy, nginx, Traefik) that handles certificates and forwards only HTTPS traffic to the FastAPI app. Example nginx location:
+   ```nginx
+   location / {
+       proxy_pass http://127.0.0.1:8000;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-Proto https;
+   }
+   ```
+   Or run Uvicorn directly with certificates:
+   ```powershell
+   $env:FL_API_SECRET = "<long-random-secret>"
+   python -m uvicorn trustfed.server.orchestrator:app `
+     --host 0.0.0.0 --port 8443 `
+     --ssl-keyfile /etc/ssl/private/trustfed.key `
+     --ssl-certfile /etc/ssl/certs/trustfed.crt
+   ```
+2. **Use strong, per-environment secrets.** Set `FL_API_SECRET` and `SECAGG_SHARED_SECRET` from a secret manager or environment file; never commit them or reuse the development defaults. Empty/whitespace API keys are rejected by the server.
+   ```bash
+   export FL_API_SECRET="$(openssl rand -base64 48)"
+   export SECAGG_SHARED_SECRET="$(openssl rand -base64 48)"
+   export SECAGG_ENABLED=1
+   ```
+   On Windows PowerShell:
+   ```powershell
+   $env:FL_API_SECRET = -join ((1..48) | ForEach-Object { [char](Get-Random -InputObject (48..122)) })
+   $env:SECAGG_SHARED_SECRET = -join ((1..48) | ForEach-Object { [char](Get-Random -InputObject (48..122)) })
+   $env:SECAGG_ENABLED = "1"
+   ```
+3. **Restrict network exposure.** Bind the app to a private interface, require TLS at the proxy, and limit which client hosts can reach `/client/register`, `/model/update`, and `/model/secagg/recovery`.
+4. **Rotate and scope credentials.** The prototype uses one shared API key; production should use per-client credentials, rotation, and audit logging. Rotate `SECAGG_SHARED_SECRET` per deployment/session and distribute it out-of-band.
 
 ---
 
@@ -269,6 +325,11 @@ All defaults in [`trustfed/config.py`](trustfed/config.py) are overridable via e
 | `DP_DELTA` | `1e-5` | Privacy failure probability $\delta$ |
 | `DP_MAX_EPSILON` | `10.0` | Hard cumulative $\varepsilon$ budget cap |
 | `DATA_DIRICHLET_ALPHA` | `0.5` | Non-IID Dirichlet skew (lower = more skewed) |
+| `SECAGG_ENABLED` | `0` | Enable pairwise-masking Secure Aggregation |
+| `SECAGG_SHARED_SECRET` | dev default | Client-side secret for deriving pairwise masks (must be strong in production) |
+| `SECAGG_SELF_MASK` | `1` | Add zero-sum per-client self-masks |
+| `SECAGG_MIN_CLIENTS` | `2` | Minimum surviving clients required for SecAgg aggregation |
+| `FL_API_SECRET` | dev default | Shared API key; empty/whitespace values are rejected |
 
 ---
 

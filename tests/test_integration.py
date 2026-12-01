@@ -161,11 +161,43 @@ class TestNonIIDIsolation:
 
 class TestOrchestratorLifecycle:
 
-    def test_auth_enforcement(self):
+    def test_auth_enforcement(self, monkeypatch):
         verify_auth(SERVER_CONFIG.api_secret)
         with pytest.raises(HTTPException) as exc_info:
             verify_auth("wrong-key")
         assert exc_info.value.status_code == 401
+
+        # Empty / whitespace-only supplied keys are rejected.
+        for bad_key in ("", " ", "\t\n  "):
+            with pytest.raises(HTTPException) as exc:
+                verify_auth(bad_key)
+            assert exc.value.status_code == 401
+
+        # A blank configured secret fails closed for every supplied key.
+        monkeypatch.setattr(SERVER_CONFIG, "api_secret", "   ")
+        for supplied in (SERVER_CONFIG.api_secret, "anything"):
+            with pytest.raises(HTTPException) as exc:
+                verify_auth(supplied)
+            assert exc.value.status_code == 401
+
+    def test_auth_uses_constant_time_compare(self, monkeypatch):
+        import trustfed.server.orchestrator as orchestrator
+
+        calls: list[tuple[bytes, bytes]] = []
+        real_compare = orchestrator.hmac.compare_digest
+
+        def spy(a, b):
+            calls.append((a, b))
+            return real_compare(a, b)
+
+        monkeypatch.setattr(orchestrator.hmac, "compare_digest", spy)
+        verify_auth(SERVER_CONFIG.api_secret)
+        assert calls == [
+            (
+                SERVER_CONFIG.api_secret.encode("utf-8"),
+                SERVER_CONFIG.api_secret.encode("utf-8"),
+            )
+        ]
 
     def test_three_clients_and_mid_session_dropout(self, isolated_orchestrator):
         SessionLocal = isolated_orchestrator

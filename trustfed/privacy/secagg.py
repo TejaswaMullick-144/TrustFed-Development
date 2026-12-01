@@ -18,14 +18,19 @@ aggregation protocol, specialised for the TrustFed model-update workflow:
   ``sum_i n_i * x_i`` and only needs ``sum_i n_i`` to form a weighted average.
 
 * When a client drops, the surviving pairwise terms and the missing self-mask
-  do **not** cancel.  Each update therefore carries precomputed
-  recovery shares for every expected peer.  The server applies shares for
-  dropped peers only; masks among surviving peers stay secret.
+  do **not** cancel.  TrustFed uses **two-phase dropout recovery**: the server
+  advertises the dropped set, survivors submit mask-cancellation shares for
+  those dropped peers only (``build_recovery_correction``), and aggregation
+  resumes.  Masks shared among surviving peers stay secret.
 
 The masks are derived from a shared secret that is known to clients but not to
 the server.  For a production system this should be replaced by authenticated
 key agreement / proper secret sharing, but a seeded PRG keeps this prototype
 dependency-free and deterministic.
+
+``build_recovery_shares`` is a convenience helper that precomputes shares for
+every peer (used by unit tests); the live client/server path uses the
+dropped-peers-only ``build_recovery_correction`` instead.
 """
 from __future__ import annotations
 
