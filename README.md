@@ -149,11 +149,16 @@ curl -X POST http://127.0.0.1:8000/session/start \
 
 ### 5. Monitor Live Telemetry (`localhost:8080`)
 
+The web dashboard is a **separate process** from the orchestrator. Keep the
+orchestrator running in one terminal, then start the dashboard in another:
+
 **Terminal 6 (Web Dashboard with Chart.js & JSON/CSV Export):**
 ```powershell
-python dashboard/monitor.py --web --web-port 8080
+python -m dashboard.monitor
 ```
-Open **http://localhost:8080** in your browser to view:
+This starts **http://127.0.0.1:8080** by default (`--host 0.0.0.0` to expose it
+on the LAN, `--web-port 8091` for another port). Open that URL in your browser
+to view:
 - Live Loss, Accuracy, F1-Score, and Cumulative $\varepsilon$ growth charts
 - Active vs. Dropped/Timed-out client status and latest `.pt` checkpoint path
 - Non-IID bank shard sizes & fraud ratios
@@ -161,7 +166,7 @@ Open **http://localhost:8080** in your browser to view:
 
 *(Or run the live Rich terminal view)*:
 ```powershell
-python dashboard/monitor.py --interval 3
+python -m dashboard.monitor --cli --interval 3
 ```
 
 ### 6. Run Baseline & Privacy–Utility Benchmarks

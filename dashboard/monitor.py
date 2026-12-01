@@ -2,18 +2,22 @@
 TrustFed live CLI and web monitoring dashboard.
 
 Polls the orchestrator's REST API and renders:
-  - Terminal mode: Rich auto-refreshing metrics table + ASCII loss curve.
   - Web mode     : Dark command-center UI with switchable Overview,
                    Consortium & Privacy, Benchmarks, and Logs & Checkpoints
                    views; 3D hover cards; Chart.js curves; an interactive
                    multi-bank SVG topology with send/receive light-beam
                    animations; and JSON/CSV report downloads.
+  - Terminal mode: Rich auto-refreshing metrics table + ASCII loss curve.
 
 Usage
 -----
-    python dashboard/monitor.py                     # terminal dashboard
-    python dashboard/monitor.py --web               # web dashboard on :8080
-    python dashboard/monitor.py --interval 5        # CLI refresh every 5 s
+    python -m dashboard.monitor                 # web dashboard on 127.0.0.1:8080
+    python -m dashboard.monitor --cli           # terminal dashboard
+    python -m dashboard.monitor --web-port 8091 # custom web port
+    python -m dashboard.monitor --host 0.0.0.0  # expose on the LAN
+
+The orchestrator must be running first (default http://127.0.0.1:8000):
+    python -m trustfed.server.run_server
 """
 from __future__ import annotations
 
@@ -41,6 +45,8 @@ from trustfed.config import DP_CONFIG, SERVER_CONFIG
 from dashboard.web_ui import WEB_HTML  # noqa: F401  (re-exported for callers/tests)
 
 BASE_URL = f"http://{SERVER_CONFIG.host}:{SERVER_CONFIG.port}"
+DEFAULT_WEB_HOST = "127.0.0.1"
+DEFAULT_WEB_PORT = 8080
 HEADERS = {"X-API-Key": SERVER_CONFIG.api_secret}
 
 
@@ -178,14 +184,18 @@ def run_terminal_dashboard(interval: int = 3) -> None:
 # Web Dashboard (FastAPI + Chart.js + JSON/CSV Export)
 # ---------------------------------------------------------------------------
 
-def run_web_dashboard(port: int = 8080) -> None:
-    """Serve the interactive TrustFed web dashboard on ``port``."""
+def create_dashboard_app():
+    """
+    Build the FastAPI dashboard app without starting a server.
+
+    Kept separate from :func:`run_web_dashboard` so tests can exercise the
+    routes through ``TestClient`` and so embedders can mount the app.
+    """
     try:
         from fastapi import FastAPI
         from fastapi.responses import HTMLResponse, JSONResponse, Response
-        import uvicorn
     except ImportError:
-        print("Install FastAPI and Uvicorn.")
+        print("Install FastAPI and Uvicorn: pip install fastapi uvicorn")
         sys.exit(1)
 
     dash_app = FastAPI(title="TrustFed Monitor")
@@ -235,21 +245,61 @@ def run_web_dashboard(port: int = 8080) -> None:
             headers={"Content-Disposition": f"attachment; filename=trustfed_report.{fmt_clean}"},
         )
 
-    print(f"Starting TrustFed web dashboard on http://localhost:{port}")
-    uvicorn.run(dash_app, host="0.0.0.0", port=port, log_level="warning")
+    return dash_app
 
 
-def main() -> None:
+def run_web_dashboard(
+    port: int = DEFAULT_WEB_PORT, host: str = DEFAULT_WEB_HOST
+) -> None:
+    """Serve the interactive TrustFed web dashboard on ``host:port``."""
+    try:
+        import uvicorn
+    except ImportError:
+        print("Install FastAPI and Uvicorn: pip install fastapi uvicorn")
+        sys.exit(1)
+
+    dash_app = create_dashboard_app()
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    print(f"Starting TrustFed web dashboard on http://{display_host}:{port}")
+    print(f"Orchestrator API expected at {BASE_URL}")
+    print("Open the dashboard URL in your browser; press Ctrl+C to stop.")
+    uvicorn.run(dash_app, host=host, port=port, log_level="warning")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the dashboard CLI parser (web mode is the default)."""
     parser = argparse.ArgumentParser(description="TrustFed Monitoring Dashboard")
-    parser.add_argument("--web", action="store_true", help="Launch web dashboard instead of CLI")
-    parser.add_argument("--web-port", type=int, default=8080, help="Web dashboard port")
-    parser.add_argument("--interval", type=int, default=3, help="CLI refresh interval (seconds)")
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--web", dest="mode", action="store_const", const="web",
+        help="Launch the web dashboard (default)",
+    )
+    mode.add_argument(
+        "--cli", dest="mode", action="store_const", const="cli",
+        help="Launch the terminal dashboard instead of the web UI",
+    )
+    parser.set_defaults(mode="web")
+    parser.add_argument(
+        "--host", default=DEFAULT_WEB_HOST,
+        help=f"Web dashboard bind host (default: {DEFAULT_WEB_HOST})",
+    )
+    parser.add_argument(
+        "--web-port", type=int, default=DEFAULT_WEB_PORT,
+        help=f"Web dashboard port (default: {DEFAULT_WEB_PORT})",
+    )
+    parser.add_argument(
+        "--interval", type=int, default=3,
+        help="CLI refresh interval in seconds (default: 3)",
+    )
+    return parser
 
-    if args.web:
-        run_web_dashboard(port=args.web_port)
-    else:
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    if args.mode == "cli":
         run_terminal_dashboard(interval=args.interval)
+    else:
+        run_web_dashboard(host=args.host, port=args.web_port)
 
 
 if __name__ == "__main__":

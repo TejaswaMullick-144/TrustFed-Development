@@ -419,6 +419,47 @@ class TestHygieneAndSafety:
         assert "beam-download" in WEB_HTML
         assert "beam-alert" in WEB_HTML
 
+    def test_dashboard_web_route_serves_html(self):
+        """GET / on the dashboard app returns 200 with the TrustFed UI markup."""
+        from fastapi.testclient import TestClient
+
+        from dashboard.monitor import create_dashboard_app
+        from dashboard.web_ui import WEB_HTML
+
+        client = TestClient(create_dashboard_app())
+        response = client.get("/")
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.text == WEB_HTML
+        for marker in (
+            "TrustFed Control Center",
+            'data-view="overview"',
+            'id="topology"',
+            'id="kpi-auprc"',
+        ):
+            assert marker in response.text
+
+    def test_monitor_cli_defaults_to_web_on_8080(self):
+        """`python -m dashboard.monitor` starts the web UI, with --cli opt-in."""
+        from dashboard.monitor import build_parser
+
+        default = build_parser().parse_args([])
+        assert default.mode == "web"
+        assert default.host == "127.0.0.1"
+        assert default.web_port == 8080
+
+        cli = build_parser().parse_args(["--cli", "--interval", "5"])
+        assert cli.mode == "cli"
+        assert cli.interval == 5
+
+        custom = build_parser().parse_args(
+            ["--web", "--host", "0.0.0.0", "--web-port", "8091"]
+        )
+        assert custom.mode == "web"
+        assert custom.host == "0.0.0.0"
+        assert custom.web_port == 8091
+
 
 class TestFedAvgAggregator:
 
