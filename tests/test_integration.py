@@ -685,6 +685,65 @@ class TestSecureAggregation:
 
 
 # ===========================================================================
+# DP + SecAgg Demo Smoke Test
+# ===========================================================================
+
+class TestSecAggDemo:
+
+    def test_demo_runs_dp_secagg_and_dropout_recovery(self, tmp_path):
+        """The demo script completes a full DP+SecAgg session with recovery."""
+        from scripts.demo_secagg_dp import run_demo
+
+        original_secagg_enabled = SECAGG_CONFIG.enabled
+        result = run_demo(
+            rounds=3,
+            num_clients=3,
+            samples=900,
+            batch_size=32,
+            steps_per_round=1,
+            seed=7,
+            data_dir=tmp_path / "demo_data",
+            checkpoint_dir=tmp_path / "demo_checkpoints",
+            verbose=False,
+        )
+
+        # The demo must restore the global SecAgg switch after it runs.
+        assert SECAGG_CONFIG.enabled == original_secagg_enabled
+
+        assert result["success"] is True
+        assert result["status"] == "completed"
+        assert result["dropout_round"] == 3
+        assert len(result["rounds"]) == 3
+
+        # Normal rounds exercised mask cancellation; the final round recovered.
+        assert result["rounds"][0]["status"] == "completed"
+        assert result["rounds"][0]["mask_cancellation_error"] is not None
+        assert result["rounds"][0]["mask_cancellation_error"] < 1e-2
+        assert result["rounds"][1]["mask_cancellation_error"] is not None
+
+        recovery = result["recovery"]
+        assert recovery["round"] == 3
+        assert recovery["dropped"] == ["bank_C"]
+        assert recovery["survivors"] == ["bank_A", "bank_B"]
+        assert recovery["shares"] == 2
+        assert recovery["recovered"] is True
+
+        final = result["final"]
+        assert final["status"] == "recovered"
+        assert final["active"] == ["bank_A", "bank_B"]
+        assert final["dropped"] == ["bank_C"]
+        assert final["cumulative_epsilon"] > 0.0
+        assert 0.0 <= final["auprc"] <= 1.0
+        assert 0.0 <= final["auc_roc"] <= 1.0
+
+        # Aggregation (including dropout recovery) must match the weighted
+        # average of the clients that actually uploaded.
+        for record in result["rounds"]:
+            assert record["aggregation_error"] is not None
+            assert record["aggregation_error"] < 1e-2
+
+
+# ===========================================================================
 # Benchmark Pipeline Smoke Test
 # ===========================================================================
 

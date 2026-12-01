@@ -71,6 +71,7 @@ minor project/
 │   └── benchmarks/
 │       └── compare_baselines.py    # Centralised vs. FL vs. TrustFed (3 DP noise regimes)
 ├── dashboard/monitor.py            # Live Rich CLI + Chart.js web monitor (:8080)
+├── scripts/demo_secagg_dp.py       # In-process DP-SGD + SecAgg demo with dropout recovery
 ├── tests/
 │   ├── test_trustfed.py            # Unit tests (FedAvg, DP, partitioner, FraudNet)
 │   └── test_integration.py         # Integration tests (3-node lifecycle, dropout, benchmarks)
@@ -180,7 +181,27 @@ Exports:
 - `artifacts/benchmarks/accuracy_f1_rounds.png`
 - `artifacts/benchmarks/privacy_utility_tradeoff.png`
 
-### 7. Run Automated Unit & Integration Tests
+### 7. Run the DP + SecAgg End-to-End Demo
+
+`scripts/demo_secagg_dp.py` runs a complete **in-process** 3-bank consortium with both **DP-SGD and Secure Aggregation enabled**—no running orchestrator or separate client processes required. It trains each bank locally with the real `DPEngine`, masks each sample-weighted update with pairwise masks, runs normal rounds where the masks cancel, then simulates `bank_C` dropping mid-round so the server pauses and requests mask-cancellation shares from `bank_A` and `bank_B`. The script prints a round-by-round table showing active vs. dropped clients, SecAgg recovery status, cumulative worst-case $\varepsilon$, and final AUPRC / ROC-AUC.
+
+```powershell
+python scripts/demo_secagg_dp.py
+```
+
+Common options:
+
+```powershell
+# Longer run with more local DP-SGD steps per round
+python scripts/demo_secagg_dp.py --rounds 4 --samples 2400 --steps-per-round 6
+
+# Reproducible run without the summary table (useful in CI)
+python scripts/demo_secagg_dp.py --seed 7 --quiet
+```
+
+The demo forces `SECAGG_ENABLED=1` for its lifetime, uses a temporary SQLite database and checkpoint directory, and restores all configuration and global state when it exits.
+
+### 8. Run Automated Unit & Integration Tests
 
 ```powershell
 python -m pytest tests/ -v --tb=short
