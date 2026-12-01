@@ -308,8 +308,72 @@ class TestClientDPSGD:
 
 
 # ===========================================================================
-# FedAvg Aggregator Tests
+# Packaging, checkpoint, and dashboard hygiene
 # ===========================================================================
+
+class TestHygieneAndSafety:
+
+    def test_pyproject_uses_valid_setuptools_backend(self):
+        import tomllib
+        from pathlib import Path
+
+        data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+        assert data["build-system"]["build-backend"] == "setuptools.build_meta"
+
+    def test_checkpoint_is_session_scoped_and_weights_only(self, tmp_path):
+        import json
+        from pathlib import Path
+
+        from trustfed.config import ServerConfig
+        from trustfed.server.aggregator import FedAvgAggregator
+
+        cfg = ServerConfig(checkpoint_dir=str(tmp_path))
+        aggregator = FedAvgAggregator(srv_cfg=cfg)
+        aggregator._round = 1
+
+        path_s1 = aggregator.save_checkpoint(
+            {"loss": 0.5, "session": "first"}, session_id=1
+        )
+        path_s2 = aggregator.save_checkpoint({"loss": 0.7}, session_id=2)
+
+        name_s1 = Path(path_s1).name
+        name_s2 = Path(path_s2).name
+        assert name_s1 == "session_1_round_0001.pt"
+        assert name_s2 == "session_2_round_0001.pt"
+        assert path_s1 != path_s2
+
+        # Weights payload contains tensors/round only — never metadata.
+        payload = torch.load(path_s1, map_location="cpu", weights_only=True)
+        assert "state_dict" in payload
+        assert "metadata" not in payload
+        assert payload["round"] == 1
+        assert payload["session_id"] == 1
+
+        # Metadata lives in a JSON sidecar and round-trips through load.
+        sidecar = Path(path_s1).with_suffix(".json")
+        assert sidecar.exists()
+        assert json.loads(sidecar.read_text(encoding="utf-8"))["loss"] == 0.5
+
+        restored = FedAvgAggregator(srv_cfg=cfg)
+        metadata = restored.load_checkpoint(path_s1)
+        assert metadata["loss"] == 0.5
+        assert restored.current_round == 1
+        assert Path(restored.latest_checkpoint_path()).suffix == ".pt"
+
+    def test_dashboard_escapes_untrusted_strings(self):
+        from dashboard.monitor import WEB_HTML
+
+        assert "function escapeHtml" in WEB_HTML
+        assert "escapeHtml(c.client_id)" in WEB_HTML
+        assert "escapeHtml(sh.client_id)" in WEB_HTML
+        assert "escapeHtml(r.clients)" in WEB_HTML
+        # Raw interpolation of untrusted client ids must be gone.
+        assert "${c.client_id}" not in WEB_HTML
+        assert "${sh.client_id}" not in WEB_HTML
+        # Session/checkpoint strings are rendered with textContent.
+        assert "document.getElementById('session-meta').textContent" in WEB_HTML
+        assert "latest_checkpoint" in WEB_HTML
+
 
 class TestFedAvgAggregator:
 

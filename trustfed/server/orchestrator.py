@@ -433,7 +433,9 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
         budget_exceeded = APP_STATE.cumulative_epsilon > DP_CONFIG.max_epsilon
 
         # Checkpoint
-        ckpt_path = APP_STATE.aggregator.save_checkpoint(metadata=metrics)
+        ckpt_path = APP_STATE.aggregator.save_checkpoint(
+            metadata=metrics, session_id=APP_STATE.session_id
+        )
         APP_STATE.latest_checkpoint = ckpt_path
 
         # Persist to DB

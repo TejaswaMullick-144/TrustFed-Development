@@ -5,6 +5,7 @@ and optional model checkpointing.
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 from pathlib import Path
@@ -166,33 +167,80 @@ class FedAvgAggregator:
     # Checkpointing
     # ------------------------------------------------------------------
 
-    def save_checkpoint(self, metadata: Optional[dict] = None) -> str:
+    def save_checkpoint(
+        self,
+        metadata: Optional[dict] = None,
+        session_id: Optional[int] = None,
+    ) -> str:
         """
-        Save global model checkpoint to disk.
+        Save the global model checkpoint to disk.
+
+        Weights and metadata are stored separately:
+          * ``<session>_round_XXXX.pt`` — tensors only, loaded with
+            ``torch.load(..., weights_only=True)``.
+          * ``<session>_round_XXXX.json`` — human-readable metadata sidecar.
+
+        The session id is part of the filename so two sessions cannot
+        overwrite each other's checkpoints.
 
         Returns the checkpoint file path.
         """
         ckpt_dir = Path(self.srv_cfg.checkpoint_dir)
-        ckpt_path = ckpt_dir / f"round_{self._round:04d}.pt"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        session_tag = (
+            f"session_{int(session_id)}" if session_id is not None else "session_unknown"
+        )
+        ckpt_path = ckpt_dir / f"{session_tag}_round_{self._round:04d}.pt"
+
+        # Never put metadata into the pickle payload: it is written as JSON.
         payload = {
-            "round": self._round,
+            "round": int(self._round),
+            "session_id": session_id,
             "state_dict": self._global_model.state_dict(),
-            "metadata": metadata or {},
         }
         torch.save(payload, ckpt_path)
+
+        meta_path = ckpt_path.with_suffix(".json")
+        try:
+            meta_path.write_text(
+                json.dumps(metadata or {}, indent=2, default=str),
+                encoding="utf-8",
+            )
+        except Exception:
+            logger.exception("Failed to write checkpoint metadata sidecar: %s", meta_path)
+
         logger.info("Checkpoint saved: %s", ckpt_path)
         return str(ckpt_path)
 
     def load_checkpoint(self, path: str) -> dict:
-        """Load a checkpoint and restore the global model."""
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        """
+        Load a checkpoint and restore the global model.
+
+        Uses ``weights_only=True`` so loading a checkpoint can never execute
+        arbitrary pickle code.  Metadata is read from the JSON sidecar; legacy
+        checkpoints that embedded a plain metadata dict are also supported.
+        """
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         self._global_model.load_state_dict(payload["state_dict"])
-        self._round = payload["round"]
+        self._round = int(payload.get("round", 0))
+
+        metadata = payload.get("metadata") or {}
+        sidecar = Path(path).with_suffix(".json")
+        if sidecar.exists():
+            try:
+                metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+            except Exception:
+                logger.warning("Could not read checkpoint metadata sidecar: %s", sidecar)
+
         logger.info("Checkpoint loaded from %s (round %d)", path, self._round)
-        return payload.get("metadata", {})
+        return metadata
 
     def latest_checkpoint_path(self) -> Optional[str]:
         """Return path to the most recent checkpoint, or None."""
         ckpt_dir = Path(self.srv_cfg.checkpoint_dir)
-        checkpoints = sorted(ckpt_dir.glob("round_*.pt"))
+        # Supports both new session-scoped names and legacy round_*.pt files.
+        checkpoints = sorted(
+            ckpt_dir.glob("*.pt"),
+            key=lambda p: p.stat().st_mtime,
+        )
         return str(checkpoints[-1]) if checkpoints else None

@@ -302,6 +302,14 @@ WEB_HTML = """<!DOCTYPE html>
 <script>
   let perfChart = null, epsChart = null;
 
+  // Escape untrusted strings before inserting any innerHTML markup.
+  // session-meta and other plain-text fields use textContent instead.
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[ch]);
+  }
+
   function initCharts() {
     if (typeof Chart === 'undefined') return;
     const commonOpts = {
@@ -370,14 +378,14 @@ WEB_HTML = """<!DOCTYPE html>
 
       document.getElementById('rounds-body').innerHTML = rounds.slice().reverse().slice(0, 20).map(r => `
         <tr>
-          <td>${r.round}</td>
+          <td>${escapeHtml(r.round)}</td>
           <td>${Number(r.loss).toFixed(4)}</td>
           <td>${Number(r.accuracy).toFixed(4)}</td>
           <td>${Number(r.f1).toFixed(4)}</td>
           <td>${Number(r.precision).toFixed(4)}</td>
           <td>${Number(r.recall).toFixed(4)}</td>
           <td>${Number(r.auc_roc).toFixed(4)}</td>
-          <td>${r.clients}</td>
+          <td>${escapeHtml(r.clients)}</td>
           <td>${Number(r.cumulative_epsilon).toFixed(4)}</td>
           <td>${Number(r.duration_s).toFixed(1)}s</td>
         </tr>`).join('');
@@ -385,18 +393,18 @@ WEB_HTML = """<!DOCTYPE html>
       const shards = s.non_iid_partitions || [];
       document.getElementById('shards-body').innerHTML = shards.map(sh => `
         <tr>
-          <td>Shard ${sh.client_id}</td>
-          <td>${sh.total_samples}</td>
-          <td>${sh.legit}</td>
-          <td>${sh.fraud}</td>
+          <td>Shard ${escapeHtml(sh.client_id)}</td>
+          <td>${escapeHtml(sh.total_samples)}</td>
+          <td>${escapeHtml(sh.legit)}</td>
+          <td>${escapeHtml(sh.fraud)}</td>
           <td>${(Number(sh.fraud_ratio) * 100).toFixed(2)}%</td>
         </tr>`).join('');
 
       document.getElementById('clients-body').innerHTML = clients.slice().reverse().slice(0, 15).map(c => `
         <tr>
-          <td>${c.client_id}</td>
-          <td>${c.round}</td>
-          <td>${c.n_samples}</td>
+          <td>${escapeHtml(c.client_id)}</td>
+          <td>${escapeHtml(c.round)}</td>
+          <td>${escapeHtml(c.n_samples)}</td>
           <td>${c.local_loss != null ? Number(c.local_loss).toFixed(4) : '-'}</td>
           <td>${c.local_accuracy != null ? Number(c.local_accuracy).toFixed(4) : '-'}</td>
           <td>${c.epsilon_spent != null ? Number(c.epsilon_spent).toFixed(4) : '0.0000'}</td>
