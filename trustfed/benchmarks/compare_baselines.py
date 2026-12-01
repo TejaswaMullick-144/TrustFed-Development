@@ -10,10 +10,15 @@ Evaluates and compares side-by-side on the held-out global test set:
        - Moderate privacy       (σ = 1.1)
        - Strong privacy / low ε (σ = 2.0)
 
-Privacy accounting matches ``trustfed.privacy.dp_engine.DPEngine`` exactly:
-per-round ε is computed from the analytic Gaussian mechanism composition
-bound over ``T = num_steps`` local steps and sequentially composed across
-federated rounds.
+DP training uses the corrected DP-SGD path from
+``trustfed.privacy.dp_engine.DPEngine``: per-sample gradients, per-example
+L2 clipping, calibrated Gaussian noise, Poisson-sampled batches, and an
+Opacus RDP accountant.
+
+Because fraud is a small minority (~2%), accuracy is reported alongside
+AUPRC (average precision), ROC-AUC, precision, recall, F1, and confusion
+matrix counts (TP/FP/TN/FN).  Every method is repeated across multiple seeds
+(default 3) and mean/std are reported.
 
 Artifacts written to ``artifacts/benchmarks/``:
   - baseline_comparison.json
@@ -26,6 +31,7 @@ Usage
 -----
     python -m trustfed.benchmarks.compare_baselines
     python -m trustfed.benchmarks.compare_baselines --rounds 10 --num-clients 3
+    python -m trustfed.benchmarks.compare_baselines --num-seeds 5
 """
 from __future__ import annotations
 
@@ -35,14 +41,18 @@ import io
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import torch
 import torch.nn as nn
+from opacus.data_loader import DPDataLoader
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
+    confusion_matrix,
     f1_score,
     precision_score,
     recall_score,
@@ -62,6 +72,24 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 ARTIFACTS_DIR = Path("artifacts/benchmarks")
 
+# Metrics reported for the final (last-round) evaluation of each method.
+FINAL_METRIC_KEYS = [
+    "loss", "accuracy", "precision", "recall", "f1",
+    "auc_roc", "auprc",
+    "tp", "fp", "tn", "fn",
+    "cumulative_epsilon", "training_time_s",
+]
+
+# Metrics reported per round.
+ROUND_METRIC_KEYS = [
+    "loss", "accuracy", "precision", "recall", "f1",
+    "auc_roc", "auprc",
+    "tp", "fp", "tn", "fn",
+    "cumulative_epsilon", "round_time_s",
+]
+
+CONFUSION_KEYS = {"tp", "fp", "tn", "fn"}
+
 
 # ---------------------------------------------------------------------------
 # Reproducibility & evaluation
@@ -72,8 +100,15 @@ def _set_seed(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def evaluate(model: FraudNet, dataset: TransactionDataset) -> dict[str, float]:
-    """Compute Loss, Accuracy, Precision, Recall, F1, and ROC-AUC on ``dataset``."""
+def evaluate(model: FraudNet, dataset: TransactionDataset) -> dict[str, float | int]:
+    """
+    Compute loss, accuracy, precision, recall, F1, ROC-AUC, AUPRC, and
+    confusion-matrix counts on ``dataset``.
+
+    AUPRC (average precision) is the primary ranking metric for the heavily
+    imbalanced fraud class, where a high accuracy can be achieved by predicting
+    "legitimate" for every transaction.
+    """
     model.eval()
     all_logits: list[float] = []
     all_labels: list[int] = []
@@ -93,17 +128,31 @@ def evaluate(model: FraudNet, dataset: TransactionDataset) -> dict[str, float]:
     probs = torch.sigmoid(logits_t).numpy()
     preds = (probs >= 0.5).astype(int)
 
-    metrics = {
+    metrics: dict[str, float | int] = {
         "loss": round(loss, 6),
         "accuracy": round(accuracy_score(labels_np, preds), 6),
         "precision": round(precision_score(labels_np, preds, zero_division=0), 6),
         "recall": round(recall_score(labels_np, preds, zero_division=0), 6),
         "f1": round(f1_score(labels_np, preds, zero_division=0), 6),
     }
+
+    # Ranking metrics.
     try:
         metrics["auc_roc"] = round(roc_auc_score(labels_np, probs), 6)
     except Exception:
         metrics["auc_roc"] = 0.0
+    try:
+        metrics["auprc"] = round(average_precision_score(labels_np, probs), 6)
+    except Exception:
+        metrics["auprc"] = 0.0
+
+    # Confusion-matrix counts (labels=[0, 1] keeps a 2x2 shape for degenerate
+    # batches containing only one class).
+    tn, fp, fn, tp = confusion_matrix(labels_np, preds, labels=[0, 1]).ravel()
+    metrics["tp"] = int(tp)
+    metrics["fp"] = int(fp)
+    metrics["tn"] = int(tn)
+    metrics["fn"] = int(fn)
     return metrics
 
 
@@ -197,13 +246,13 @@ def run_federated(
     """
     Simulate federated training locally across non-IID client shards.
 
-    When ``with_dp=True``, applies per-step gradient clipping + calibrated
-    Gaussian noise locally at each bank node and tracks cumulative ε via
-    ``DPEngine.compute_round_epsilon`` + sequential composition.
+    When ``with_dp=True``, each bank node uses the corrected DP-SGD path:
+    Poisson-sampled batches, per-example L2 clipping, calibrated Gaussian
+    noise, and Opacus RDP accounting (``DPEngine.record_steps``).
     """
     _set_seed(seed)
     n_clients = num_clients or partitioner.num_clients
-    run_label = label or (f"TrustFed (FL+DP, σ={noise_multiplier})" if with_dp else "FL (FedAvg, no DP)")
+    run_label = label or (f"TrustFed (FL+DP, sigma={noise_multiplier})" if with_dp else "FL (FedAvg, no DP)")
     logger.info("=== %s ===", run_label)
 
     dp_cfg = DPConfig(
@@ -238,7 +287,6 @@ def run_federated(
         global_weights_bytes = aggregator.get_global_weights_bytes()
 
         client_updates = []
-        round_epsilons = []
 
         for cid in range(n_clients):
             train_ds, loader = client_data[cid]
@@ -250,32 +298,55 @@ def run_federated(
             pos_weight = train_ds.pos_weight()
             criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
             optimizer = Adam(local_model.parameters(), lr=FL_CONFIG.learning_rate)
-
-            num_steps = 0
             local_model.train()
-            for _ in range(local_epochs):
-                for X_batch, y_batch in loader:
-                    if X_batch.size(0) < 2:
-                        continue
-                    optimizer.zero_grad()
-                    loss = criterion(local_model(X_batch), y_batch)
-                    loss.backward()
-
-                    if with_dp and dp_engines:
-                        dp_engines[cid].clip_gradients(local_model)
-                        dp_engines[cid].add_noise(local_model, batch_size=len(X_batch))
-
-                    optimizer.step()
-                    num_steps += 1
 
             if with_dp and dp_engines:
-                eps_round = dp_engines[cid].compute_round_epsilon(
-                    dataset_size=len(train_ds),
-                    batch_size=FL_CONFIG.batch_size,
+                dp_engine = dp_engines[cid]
+                dp_engine.prepare_model(local_model)
+
+                # Poisson sampling rate must match the RDP accountant's
+                # assumption q = batch_size / dataset_size.
+                sample_rate = min(
+                    1.0, FL_CONFIG.batch_size / max(len(train_ds), 1)
+                )
+                dp_loader = DPDataLoader(
+                    dataset=loader.dataset,
+                    sample_rate=sample_rate,
+                    collate_fn=loader.collate_fn,
+                    num_workers=0,
+                )
+
+                num_steps = 0
+                for _ in range(local_epochs):
+                    for X_batch, y_batch in dp_loader:
+                        num_steps += 1  # every Poisson draw consumes budget
+                        batch_size = int(X_batch.size(0))
+                        if batch_size == 0:
+                            continue
+
+                        optimizer.zero_grad(set_to_none=True)
+                        per_sample = dp_engine.compute_per_sample_gradients(
+                            local_model, X_batch, y_batch, criterion
+                        )
+                        dp_engine.privatize_gradients(
+                            local_model, per_sample, batch_size=batch_size
+                        )
+                        optimizer.step()
+
+                dp_engine.record_steps(
+                    noise_multiplier=dp_cfg.noise_multiplier,
+                    sample_rate=sample_rate,
                     num_steps=num_steps,
                 )
-                dp_engines[cid].record_round(eps_round)
-                round_epsilons.append(eps_round)
+            else:
+                for _ in range(local_epochs):
+                    for X_batch, y_batch in loader:
+                        if X_batch.size(0) < 2:
+                            continue
+                        optimizer.zero_grad()
+                        loss = criterion(local_model(X_batch), y_batch)
+                        loss.backward()
+                        optimizer.step()
 
             client_updates.append({
                 "state_dict": local_model.state_dict(),
@@ -284,8 +355,9 @@ def run_federated(
             })
 
         aggregator.aggregate(client_updates)
-        if with_dp and round_epsilons:
-            total_eps += float(np.mean(round_epsilons))
+        if with_dp and dp_engines:
+            # Worst-case (max) client spend mirrors server-side enforcement.
+            total_eps = max(engine.cumulative_epsilon for engine in dp_engines)
 
         metrics = evaluate(aggregator.global_model, test_ds)
         metrics["round"] = rnd
@@ -293,9 +365,10 @@ def run_federated(
         metrics["round_time_s"] = round(time.time() - rnd_start, 3)
         round_metrics.append(metrics)
         logger.info(
-            "  Round %2d/%d — loss=%.4f acc=%.4f f1=%.4f auc=%.4f ε=%.4f (%.2fs)",
+            "  Round %2d/%d — loss=%.4f acc=%.4f f1=%.4f auc=%.4f auprc=%.4f ε=%.4f (%.2fs)",
             rnd, num_rounds, metrics["loss"], metrics["accuracy"],
-            metrics["f1"], metrics["auc_roc"], total_eps, metrics["round_time_s"],
+            metrics["f1"], metrics["auc_roc"], metrics["auprc"],
+            total_eps, metrics["round_time_s"],
         )
 
     duration = time.time() - t0
@@ -310,45 +383,133 @@ def run_federated(
 
 
 # ---------------------------------------------------------------------------
+# Multi-seed aggregation
+# ---------------------------------------------------------------------------
+
+def resolve_seeds(
+    seed: int,
+    num_seeds: int = 3,
+    seeds: Optional[list[int]] = None,
+) -> list[int]:
+    """Return the explicit seed list, or ``seed, seed+1, ...`` for ``num_seeds``."""
+    if seeds:
+        # Preserve order but drop duplicates.
+        return list(dict.fromkeys(int(s) for s in seeds))
+    if num_seeds < 1:
+        raise ValueError("num_seeds must be >= 1")
+    return [int(seed) + i for i in range(int(num_seeds))]
+
+
+def _aggregate_rounds(round_lists: list[list[dict]]) -> list[dict]:
+    """Average per-round metrics across seeds and attach per-metric std."""
+    round_lists = [rl for rl in round_lists if rl]
+    if not round_lists:
+        return []
+    n_rounds = min(len(rl) for rl in round_lists)
+    aggregated: list[dict] = []
+    for i in range(n_rounds):
+        rows = [rl[i] for rl in round_lists]
+        out: dict = {"round": rows[0].get("round", i + 1)}
+        for metric in ROUND_METRIC_KEYS:
+            values = [float(row.get(metric, 0.0)) for row in rows]
+            mean = float(np.mean(values))
+            std = float(np.std(values))
+            out[metric] = int(round(mean)) if metric in CONFUSION_KEYS else round(mean, 6)
+            out[f"{metric}_std"] = round(std, 6)
+        aggregated.append(out)
+    return aggregated
+
+
+def _aggregate_seed_results(
+    per_seed: dict[int, dict[str, dict]],
+) -> dict[str, dict]:
+    """
+    Collapse ``{seed: {method_key: result}}`` into mean/std summaries.
+
+    Each output entry keeps the legacy scalar keys (so existing consumers keep
+    working) and adds ``<metric>_std`` plus ``seeds``/``num_seeds``/``per_seed``.
+    """
+    seeds = sorted(per_seed)
+    if not seeds:
+        return {}
+
+    method_keys = list(per_seed[seeds[0]].keys())
+    aggregated: dict[str, dict] = {}
+    for key in method_keys:
+        runs = [per_seed[s][key] for s in seeds]
+        first = runs[0]
+        out: dict = {
+            "label": first["label"],
+            "privacy": first["privacy"],
+            "noise_multiplier": first["noise_multiplier"],
+            "delta": first["delta"],
+            "seeds": seeds,
+            "num_seeds": len(seeds),
+            "per_seed": {
+                str(seed): {
+                    metric: per_seed[seed][key].get(metric)
+                    for metric in FINAL_METRIC_KEYS
+                }
+                for seed in seeds
+            },
+        }
+
+        for metric in FINAL_METRIC_KEYS:
+            values = [float(run.get(metric, 0.0)) for run in runs]
+            mean = float(np.mean(values))
+            std = float(np.std(values))
+            out[metric] = int(round(mean)) if metric in CONFUSION_KEYS else round(mean, 6)
+            out[f"{metric}_std"] = round(std, 6)
+
+        out["all_rounds"] = _aggregate_rounds([run.get("all_rounds", []) for run in runs])
+        aggregated[key] = out
+    return aggregated
+
+
+# ---------------------------------------------------------------------------
 # Artifact export (CSV + Matplotlib plots)
 # ---------------------------------------------------------------------------
 
 def export_csv_reports(results: dict, out_dir: Path) -> None:
-    """Export baseline_comparison.csv and round_metrics.csv to ``out_dir``."""
+    """Export baseline_comparison.csv and round_metrics.csv to ``out_dir``.
+
+    Every metric is written as a mean followed by its across-seed std.
+    """
     summary_path = out_dir / "baseline_comparison.csv"
     with summary_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "key", "method", "privacy", "noise_multiplier", "delta",
-            "loss", "accuracy", "precision", "recall", "f1", "auc_roc",
-            "cumulative_epsilon", "training_time_s",
-        ])
+        header = ["key", "method", "privacy", "noise_multiplier", "delta", "num_seeds"]
+        for metric in FINAL_METRIC_KEYS:
+            header.extend([metric, f"{metric}_std"])
+        writer.writerow(header)
+
         for key, r in results.items():
             if key == "metadata":
                 continue
-            writer.writerow([
-                key, r["label"], r["privacy"], r["noise_multiplier"], r["delta"],
-                r["loss"], r["accuracy"], r["precision"], r["recall"],
-                r["f1"], r["auc_roc"], r.get("cumulative_epsilon", 0.0),
-                r["training_time_s"],
-            ])
+            row = [
+                key, r["label"], r["privacy"], r["noise_multiplier"],
+                r["delta"], r.get("num_seeds", 1),
+            ]
+            for metric in FINAL_METRIC_KEYS:
+                row.extend([r.get(metric, 0.0), r.get(f"{metric}_std", 0.0)])
+            writer.writerow(row)
 
     rounds_path = out_dir / "round_metrics.csv"
     with rounds_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "key", "method", "round", "loss", "accuracy", "precision",
-            "recall", "f1", "auc_roc", "cumulative_epsilon", "round_time_s",
-        ])
+        header = ["key", "method", "round"]
+        for metric in ROUND_METRIC_KEYS:
+            header.extend([metric, f"{metric}_std"])
+        writer.writerow(header)
+
         for key, r in results.items():
             if key == "metadata":
                 continue
             for rm in r.get("all_rounds", []):
-                writer.writerow([
-                    key, r["label"], rm["round"], rm["loss"], rm["accuracy"],
-                    rm["precision"], rm["recall"], rm["f1"], rm["auc_roc"],
-                    rm["cumulative_epsilon"], rm["round_time_s"],
-                ])
+                row = [key, r["label"], rm["round"]]
+                for metric in ROUND_METRIC_KEYS:
+                    row.extend([rm.get(metric, 0.0), rm.get(f"{metric}_std", 0.0)])
+                writer.writerow(row)
 
 
 def generate_plots(results: dict, out_dir: Path) -> list[str]:
@@ -417,11 +578,13 @@ def generate_plots(results: dict, out_dir: Path) -> list[str]:
         acc_vals = [e["accuracy"] for e in dp_entries]
         f1_vals = [e["f1"] for e in dp_entries]
         auc_vals = [e["auc_roc"] for e in dp_entries]
+        auprc_vals = [e["auprc"] for e in dp_entries]
 
         fig2, ax = plt.subplots(figsize=(8.5, 5.2))
         ax.plot(eps_vals, acc_vals, marker="o", linewidth=2, label="Accuracy", color="#1971c2")
         ax.plot(eps_vals, f1_vals, marker="s", linewidth=2, label="F1-Score", color="#e03131")
         ax.plot(eps_vals, auc_vals, marker="^", linewidth=2, label="ROC-AUC", color="#2b8a3e")
+        ax.plot(eps_vals, auprc_vals, marker="D", linewidth=2, label="AUPRC (Average Precision)", color="#6741d9")
 
         for e in dp_entries:
             ax.annotate(
@@ -436,6 +599,7 @@ def generate_plots(results: dict, out_dir: Path) -> list[str]:
         if "fl_no_dp" in results:
             ax.axhline(results["fl_no_dp"]["f1"], linestyle="--", color="#e03131", alpha=0.45, label="FL No-DP F1")
             ax.axhline(results["fl_no_dp"]["auc_roc"], linestyle=":", color="#2b8a3e", alpha=0.45, label="FL No-DP AUC")
+            ax.axhline(results["fl_no_dp"]["auprc"], linestyle="-.", color="#6741d9", alpha=0.45, label="FL No-DP AUPRC")
 
         ax.set_title(f"Privacy–Utility Trade-off (Fixed δ={DP_CONFIG.delta:.0e})", fontsize=12, fontweight="bold")
         ax.set_xlabel("Cumulative Privacy Budget (ε) — Lower is Stronger Privacy")
@@ -461,50 +625,88 @@ def run_all_benchmarks(
     local_epochs: int = FL_CONFIG.local_epochs,
     num_clients: int = FL_CONFIG.num_clients,
     seed: int = DATA_CONFIG.seed,
+    num_seeds: int = 3,
+    seeds: Optional[list[int]] = None,
     out_dir: Path = ARTIFACTS_DIR,
     data_cfg: Optional[DataConfig] = None,
 ) -> dict:
-    """Execute the full benchmark suite and write JSON, CSV, and PNG artifacts."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    partitioner = FederatedDataPartitioner(cfg=data_cfg, num_clients=num_clients)
-    client_summary = partitioner.client_data_summary()
+    """
+    Execute the full benchmark suite and write JSON, CSV, and PNG artifacts.
 
+    Every method is run once per seed (default 3 consecutive seeds) and the
+    final artifacts report the mean and standard deviation across seeds.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seed_list = resolve_seeds(seed, num_seeds=num_seeds, seeds=seeds)
+
+    per_seed_results: dict[int, dict[str, dict]] = {}
+    first_partitioner: Optional[FederatedDataPartitioner] = None
+
+    for run_seed in seed_list:
+        logger.info("########## Seed %d/%d ##########", run_seed, len(seed_list))
+        run_cfg = data_cfg
+        if data_cfg is not None:
+            run_cfg = replace(data_cfg, seed=run_seed)
+        elif run_seed != DATA_CONFIG.seed:
+            run_cfg = replace(DATA_CONFIG, seed=run_seed)
+
+        partitioner = FederatedDataPartitioner(cfg=run_cfg, num_clients=num_clients)
+        if first_partitioner is None:
+            first_partitioner = partitioner
+
+        seed_results: dict[str, dict] = {}
+
+        # 1. Centralised upper bound
+        seed_results["centralised"] = run_centralised(
+            partitioner, num_epochs=num_rounds, num_clients=num_clients,
+            seed=run_seed,
+        )
+
+        # 2. Standard FL without DP
+        seed_results["fl_no_dp"] = run_federated(
+            partitioner, num_rounds=num_rounds, local_epochs=local_epochs,
+            num_clients=num_clients, with_dp=False, seed=run_seed,
+        )
+
+        # 3. TrustFed (FL + Local DP) across 3 privacy regimes
+        dp_regimes = [
+            ("fl_dp_low_noise", 0.6, "TrustFed DP (Low Noise, sigma=0.6)"),
+            ("fl_dp_moderate", 1.1, "TrustFed DP (Moderate, sigma=1.1)"),
+            ("fl_dp_strong", 2.0, "TrustFed DP (Strong Privacy, sigma=2.0)"),
+        ]
+        for key, sigma, lbl in dp_regimes:
+            seed_results[key] = run_federated(
+                partitioner, num_rounds=num_rounds, local_epochs=local_epochs,
+                num_clients=num_clients, with_dp=True, noise_multiplier=sigma,
+                label=lbl, seed=run_seed,
+            )
+
+        per_seed_results[run_seed] = seed_results
+
+    include_meta = first_partitioner is not None
     results: dict = {
         "metadata": {
             "num_clients": num_clients,
             "num_rounds": num_rounds,
             "local_epochs": local_epochs,
-            "dirichlet_alpha": DATA_CONFIG.dirichlet_alpha,
+            "base_seed": seed,
+            "seeds": seed_list,
+            "num_seeds": len(seed_list),
+            "dirichlet_alpha": (data_cfg or DATA_CONFIG).dirichlet_alpha,
             "delta": DP_CONFIG.delta,
             "max_grad_norm": DP_CONFIG.max_grad_norm,
-            "dp_accounting": "Per-round analytic Gaussian bound + sequential composition across rounds",
-            "non_iid_partitions": client_summary,
+            "evaluation_metrics": [
+                "loss", "accuracy", "precision", "recall", "f1",
+                "auc_roc", "auprc", "tp", "fp", "tn", "fn",
+            ],
+            "aggregation": "mean and population std across seeds",
+            "dp_accounting": "Opacus RDP accountant over per-sample-clipped DP-SGD steps",
+            "non_iid_partitions": (
+                first_partitioner.client_data_summary() if include_meta else {}
+            ),
         }
     }
-
-    # 1. Centralised upper bound
-    results["centralised"] = run_centralised(
-        partitioner, num_epochs=num_rounds, num_clients=num_clients, seed=seed
-    )
-
-    # 2. Standard FL without DP
-    results["fl_no_dp"] = run_federated(
-        partitioner, num_rounds=num_rounds, local_epochs=local_epochs,
-        num_clients=num_clients, with_dp=False, seed=seed,
-    )
-
-    # 3. TrustFed (FL + Local DP) across 3 privacy regimes
-    dp_regimes = [
-        ("fl_dp_low_noise", 0.6, "TrustFed DP (Low Noise, σ=0.6)"),
-        ("fl_dp_moderate", 1.1, "TrustFed DP (Moderate, σ=1.1)"),
-        ("fl_dp_strong", 2.0, "TrustFed DP (Strong Privacy, σ=2.0)"),
-    ]
-    for key, sigma, lbl in dp_regimes:
-        results[key] = run_federated(
-            partitioner, num_rounds=num_rounds, local_epochs=local_epochs,
-            num_clients=num_clients, with_dp=True, noise_multiplier=sigma,
-            label=lbl, seed=seed,
-        )
+    results.update(_aggregate_seed_results(per_seed_results))
 
     # Save structured artifacts
     json_path = out_dir / "baseline_comparison.json"
@@ -517,23 +719,26 @@ def run_all_benchmarks(
     for p in plots:
         logger.info("Plot generated: %s", p)
 
-    # Print formatted comparison table
-    print("\n" + "=" * 96)
+    # Print formatted comparison table (mean ± std across seeds)
+    print("\n" + "=" * 112)
     print(
         f"{'Method':<36} {'Loss':>7} {'Acc':>7} {'Prec':>7} "
-        f"{'Rec':>7} {'F1':>7} {'AUC':>7} {'ε':>8} {'Time(s)':>8}"
+        f"{'Rec':>7} {'F1':>7} {'AUC':>7} {'AUPRC':>7} "
+        f"{'TP':>6} {'FP':>6} {'TN':>6} {'FN':>6} {'Eps':>8}"
     )
-    print("=" * 96)
+    print("=" * 112)
     for key, r in results.items():
         if key == "metadata":
             continue
         print(
             f"{r['label']:<36} {r['loss']:>7.4f} {r['accuracy']:>7.4f} "
             f"{r['precision']:>7.4f} {r['recall']:>7.4f} {r['f1']:>7.4f} "
-            f"{r['auc_roc']:>7.4f} {r.get('cumulative_epsilon', 0.0):>8.4f} "
-            f"{r['training_time_s']:>8.2f}"
+            f"{r['auc_roc']:>7.4f} {r['auprc']:>7.4f} "
+            f"{r['tp']:>6d} {r['fp']:>6d} {r['tn']:>6d} {r['fn']:>6d} "
+            f"{r.get('cumulative_epsilon', 0.0):>8.4f}"
         )
-    print("=" * 96)
+    print("=" * 112)
+    print(f"Seeds: {seed_list} (mean/std reported in artifacts)")
     print(f"Artifacts directory: {out_dir.resolve()}")
     return results
 
@@ -543,7 +748,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rounds", type=int, default=FL_CONFIG.num_rounds, help="Number of FL rounds / centralised epochs")
     parser.add_argument("--local-epochs", type=int, default=FL_CONFIG.local_epochs, help="Local epochs per round")
     parser.add_argument("--num-clients", type=int, default=FL_CONFIG.num_clients, help="Number of non-IID bank shards")
-    parser.add_argument("--seed", type=int, default=DATA_CONFIG.seed, help="Random seed")
+    parser.add_argument("--seed", type=int, default=DATA_CONFIG.seed, help="Base random seed")
+    parser.add_argument(
+        "--num-seeds", type=int, default=3,
+        help="Number of consecutive seeds to run (default: 3)",
+    )
+    parser.add_argument(
+        "--seeds", type=int, nargs="+", default=None,
+        help="Explicit seed list; overrides --seed/--num-seeds",
+    )
     parser.add_argument("--out-dir", type=str, default=str(ARTIFACTS_DIR), help="Output directory for JSON/CSV/PNG artifacts")
     return parser.parse_args()
 
@@ -555,6 +768,8 @@ def main() -> None:
         local_epochs=args.local_epochs,
         num_clients=args.num_clients,
         seed=args.seed,
+        num_seeds=args.num_seeds,
+        seeds=args.seeds,
         out_dir=Path(args.out_dir),
     )
 

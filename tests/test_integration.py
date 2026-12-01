@@ -443,6 +443,87 @@ class TestOrchestratorGuardrails:
 
 class TestBenchmarkPipeline:
 
+    def test_evaluate_reports_auprc_and_confusion_counts(self, tmp_path):
+        """AUPRC and TP/FP/TN/FN are reported so imbalance is visible."""
+        from trustfed.benchmarks.compare_baselines import evaluate
+
+        cfg = DataConfig(
+            num_samples=600,
+            fraud_ratio=0.05,
+            dataset_path=str(tmp_path / "eval_tx.parquet"),
+            seed=3,
+        )
+        partitioner = FederatedDataPartitioner(cfg=cfg, num_clients=2)
+        test_ds = partitioner.get_global_test_dataset()
+
+        metrics = evaluate(build_model(), test_ds)
+
+        for key in ("auc_roc", "auprc", "precision", "recall", "f1",
+                    "tp", "fp", "tn", "fn"):
+            assert key in metrics, f"Missing metric: {key}"
+
+        assert 0.0 <= metrics["auprc"] <= 1.0
+        assert 0.0 <= metrics["auc_roc"] <= 1.0
+        # Confusion counts must partition the whole test set.
+        assert (
+            metrics["tp"] + metrics["fp"] + metrics["tn"] + metrics["fn"]
+            == len(test_ds)
+        )
+
+    def test_multi_seed_aggregation_reports_mean_and_std(self):
+        """_aggregate_seed_results produces mean, std, and per-seed detail."""
+        from trustfed.benchmarks.compare_baselines import (
+            _aggregate_seed_results,
+            resolve_seeds,
+        )
+
+        seeds = resolve_seeds(10)  # default 3 consecutive seeds
+        assert seeds == [10, 11, 12]
+
+        per_seed: dict[int, dict[str, dict]] = {}
+        for offset, seed in enumerate(seeds):
+            per_seed[seed] = {
+                "fl_no_dp": {
+                    "label": "FL (FedAvg, no DP)",
+                    "privacy": "none",
+                    "noise_multiplier": 0.0,
+                    "delta": 0.0,
+                    "loss": 1.0 + offset,
+                    "accuracy": 0.80,
+                    "precision": 0.50,
+                    "recall": 0.40,
+                    "f1": 0.44,
+                    "auc_roc": 0.70,
+                    "auprc": 0.30 + 0.01 * offset,
+                    "tp": 10,
+                    "fp": 5,
+                    "tn": 80,
+                    "fn": 5,
+                    "cumulative_epsilon": 0.0,
+                    "training_time_s": 1.0,
+                    "all_rounds": [{
+                        "round": 1, "loss": 1.0 + offset, "accuracy": 0.80,
+                        "precision": 0.50, "recall": 0.40, "f1": 0.44,
+                        "auc_roc": 0.70, "auprc": 0.30, "tp": 10, "fp": 5,
+                        "tn": 80, "fn": 5, "cumulative_epsilon": 0.0,
+                        "round_time_s": 0.1,
+                    }],
+                }
+            }
+
+        agg = _aggregate_seed_results(per_seed)["fl_no_dp"]
+
+        assert agg["num_seeds"] == 3
+        assert agg["seeds"] == seeds
+        assert agg["loss"] == pytest.approx(2.0)
+        assert agg["loss_std"] == pytest.approx(0.816497, rel=1e-5)
+        assert agg["auprc"] == pytest.approx(0.31)
+        assert "auprc_std" in agg
+        assert agg["tp"] == 10
+        assert len(agg["all_rounds"]) == 1
+        assert "auprc_std" in agg["all_rounds"][0]
+        assert set(agg["per_seed"]) == {str(s) for s in seeds}
+
     def test_compare_baselines_exports_artifacts(self, tmp_path):
         """Verify compare_baselines produces JSON, CSVs, and PNG charts."""
         from trustfed.benchmarks.compare_baselines import run_all_benchmarks
@@ -459,6 +540,7 @@ class TestBenchmarkPipeline:
             num_rounds=2,
             local_epochs=1,
             num_clients=3,
+            num_seeds=1,
             out_dir=out_dir,
             data_cfg=small_cfg,
         )
@@ -469,8 +551,31 @@ class TestBenchmarkPipeline:
         assert results["fl_dp_moderate"]["cumulative_epsilon"] > 0.0
         assert results["fl_dp_strong"]["cumulative_epsilon"] < results["fl_dp_low_noise"]["cumulative_epsilon"]
 
+        # Every method reports ranking metrics, confusion counts, and seed std.
+        for key in ("centralised", "fl_no_dp", "fl_dp_moderate"):
+            r = results[key]
+            for metric in ("auprc", "tp", "fp", "tn", "fn"):
+                assert metric in r, f"{key} missing {metric}"
+                assert f"{metric}_std" in r
+            assert 0.0 <= r["auprc"] <= 1.0
+            assert r["tp"] + r["fp"] + r["tn"] + r["fn"] > 0
+
+        assert results["metadata"]["num_seeds"] == 1
+        assert results["metadata"]["seeds"] == [42]
+
         assert (out_dir / "baseline_comparison.json").exists()
         assert (out_dir / "baseline_comparison.csv").exists()
         assert (out_dir / "round_metrics.csv").exists()
         assert (out_dir / "accuracy_f1_rounds.png").exists()
         assert (out_dir / "privacy_utility_tradeoff.png").exists()
+
+        with (out_dir / "baseline_comparison.csv").open(encoding="utf-8") as f:
+            header = f.readline().strip().split(",")
+        for column in ("auprc", "auprc_std", "tp", "fp", "tn", "fn",
+                       "accuracy_std", "f1_std"):
+            assert column in header, f"Missing CSV column: {column}"
+
+        payload = json.loads(
+            (out_dir / "baseline_comparison.json").read_text(encoding="utf-8")
+        )
+        assert "per_seed" in payload["fl_no_dp"]
