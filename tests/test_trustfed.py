@@ -452,6 +452,188 @@ class TestFedAvgAggregator:
 
 
 # ===========================================================================
+# Secure Aggregation (pairwise masking + dropout recovery)
+# ===========================================================================
+
+class TestSecAgg:
+
+    SECRET = "unit-test-secagg-secret"
+    SESSION_ID = 99
+    ROUND = 1
+
+    def _update(
+        self,
+        value: float,
+        n_samples: int,
+        cid: str,
+        participants: list[str],
+    ) -> dict:
+        from trustfed.privacy.secagg import (
+            build_recovery_shares,
+            mask_state_dict,
+        )
+
+        model = build_model()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(value)
+        state_dict = model.state_dict()
+
+        masked = mask_state_dict(
+            state_dict,
+            client_id=cid,
+            n_samples=n_samples,
+            participants=participants,
+            session_id=self.SESSION_ID,
+            round_number=self.ROUND,
+            secret=self.SECRET,
+        )
+        meta = build_recovery_shares(
+            state_dict,
+            client_id=cid,
+            participants=participants,
+            session_id=self.SESSION_ID,
+            round_number=self.ROUND,
+            secret=self.SECRET,
+        )
+        meta.update(
+            {
+                "participants": participants,
+                "session_id": self.SESSION_ID,
+                "round": self.ROUND,
+            }
+        )
+        return {
+            "state_dict": masked,
+            "n_samples": n_samples,
+            "client_id": cid,
+            "secagg": meta,
+        }
+
+    @staticmethod
+    def _assert_model_value(state_dict: dict, expected: float, atol: float = 1e-4):
+        for name, tensor in state_dict.items():
+            if "weight" in name or "bias" in name:
+                assert torch.allclose(
+                    tensor, torch.full_like(tensor, expected), atol=atol
+                ), f"{name}: expected {expected}, got {tensor.mean().item()}"
+
+    def test_pairwise_masks_cancel_and_exact_sum_recovered(self):
+        participants = ["bank_A", "bank_B", "bank_C"]
+        updates = [
+            self._update(1.0, 300, "bank_A", participants),
+            self._update(2.0, 200, "bank_B", participants),
+            self._update(5.0, 100, "bank_C", participants),
+        ]
+
+        # Individual masked updates must not equal the raw update.
+        raw_a = updates[0]["state_dict"]["network.0.weight"]
+        assert raw_a.mean().item() != 1.0 * 300
+
+        agg = FedAvgAggregator()
+        out = agg.aggregate_secagg(updates)
+
+        expected = (1.0 * 300 + 2.0 * 200 + 5.0 * 100) / 600
+        self._assert_model_value(out, expected)
+
+    def test_dropout_recovery_matches_active_weighted_average(self):
+        from trustfed.privacy.secagg import combine_recovery_corrections
+
+        participants = ["bank_A", "bank_B", "bank_C"]
+        updates = [
+            self._update(1.0, 300, "bank_A", participants),
+            self._update(2.0, 200, "bank_B", participants),
+            self._update(9.0, 100, "bank_C", participants),
+        ]
+
+        active = updates[:2]
+        dropped = ["bank_C"]
+        corrections = combine_recovery_corrections(active, dropped)
+
+        agg = FedAvgAggregator()
+        out = agg.aggregate_secagg(
+            active,
+            dropped_client_ids=dropped,
+            recovery_corrections=corrections,
+        )
+
+        expected = (1.0 * 300 + 2.0 * 200) / 500
+        self._assert_model_value(out, expected)
+
+    def test_recovery_shares_are_limited_to_dropped_peers(self):
+        from trustfed.privacy.secagg import build_recovery_correction
+
+        participants = ["bank_A", "bank_B", "bank_C"]
+        model = build_model()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(1.0)
+
+        shares = build_recovery_correction(
+            model.state_dict(),
+            client_id="bank_A",
+            dropped_client_ids=["bank_C"],
+            participants=participants,
+            session_id=self.SESSION_ID,
+            round_number=self.ROUND,
+            secret=self.SECRET,
+        )
+
+        # Only the dropped peer's masks are revealed; the surviving peer's
+        # masks stay secret.
+        assert set(shares["pair_corrections"]) == {"bank_C"}
+        assert set(shares["self_masks"]) == {"bank_C"}
+        assert "bank_B" not in shares["pair_corrections"]
+
+    def test_recovery_requires_two_survivors(self):
+        from trustfed.privacy.secagg import SecAggError, combine_recovery_corrections
+
+        participants = ["bank_A", "bank_B", "bank_C"]
+        updates = [
+            self._update(1.0, 100, cid, participants) for cid in participants
+        ]
+        with pytest.raises(SecAggError):
+            combine_recovery_corrections(updates[:1], ["bank_B", "bank_C"])
+
+    def test_insufficient_active_clients_rejected(self):
+        from trustfed.privacy.secagg import SecAggError
+
+        participants = ["bank_A", "bank_B"]
+        update = self._update(1.0, 100, "bank_A", participants)
+        agg = FedAvgAggregator()
+        with pytest.raises(SecAggError):
+            agg.aggregate_secagg([update])
+
+    def test_mismatched_shapes_rejected(self):
+        from trustfed.privacy.secagg import SecAggError
+
+        participants = ["bank_A", "bank_B"]
+        good = self._update(1.0, 100, "bank_A", participants)
+        bad = self._update(2.0, 100, "bank_B", participants)
+        bad["state_dict"] = dict(bad["state_dict"])
+        bad["state_dict"]["network.0.weight"] = torch.zeros(
+            1, dtype=bad["state_dict"]["network.0.weight"].dtype
+        )
+
+        agg = FedAvgAggregator()
+        with pytest.raises(SecAggError):
+            agg.aggregate_secagg([good, bad])
+
+    def test_missing_keys_rejected(self):
+        from trustfed.privacy.secagg import SecAggError
+
+        participants = ["bank_A", "bank_B"]
+        good = self._update(1.0, 100, "bank_A", participants)
+        bad = self._update(2.0, 100, "bank_B", participants)
+        bad["state_dict"] = dict(bad["state_dict"])
+        bad["state_dict"].pop("network.0.weight")
+
+        agg = FedAvgAggregator()
+        with pytest.raises(SecAggError):
+            agg.aggregate_secagg([good, bad])
+
+
+# ===========================================================================
 # Non-IID Data Partitioner Tests
 # ===========================================================================
 

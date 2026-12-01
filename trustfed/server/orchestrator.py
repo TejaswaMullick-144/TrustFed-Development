@@ -39,9 +39,10 @@ from sklearn.metrics import (
 )
 from sqlalchemy.orm import Session
 
-from trustfed.config import FL_CONFIG, DP_CONFIG, SERVER_CONFIG
+from trustfed.config import FL_CONFIG, DP_CONFIG, SECAGG_CONFIG, SERVER_CONFIG
 from trustfed.data.partitioner import FederatedDataPartitioner
 from trustfed.models.fraud_net import FraudNet
+from trustfed.privacy.secagg import SecAggError, combine_recovery_corrections
 from trustfed.server.aggregator import FedAvgAggregator
 from trustfed.server.database import (
     ClientNode,
@@ -83,6 +84,10 @@ class AppState:
         self._lock = threading.Lock()
         self._agg_lock = threading.Lock()
 
+        # SecAgg dropout recovery state for the current round.
+        self.secagg_pending: Optional[dict] = None
+        self._secagg_recoveries: dict[str, dict] = {}
+
         # Cumulative epsilon tracked server-side across a session.  This is the
         # worst-case (max) per-round client spend, not an average, so a single
         # high-spend client cannot be hidden by low-spend peers.
@@ -123,6 +128,25 @@ class AppState:
         with self._lock:
             self._updates.clear()
 
+    def set_secagg_pending(self, pending: Optional[dict]) -> None:
+        with self._lock:
+            self.secagg_pending = pending
+            if pending is None:
+                self._secagg_recoveries.clear()
+
+    def add_secagg_recovery(self, client_id: str, meta: dict) -> None:
+        with self._lock:
+            self._secagg_recoveries[client_id] = meta
+
+    def get_secagg_recoveries(self) -> dict[str, dict]:
+        with self._lock:
+            return dict(self._secagg_recoveries)
+
+    def clear_secagg_state(self) -> None:
+        with self._lock:
+            self.secagg_pending = None
+            self._secagg_recoveries.clear()
+
     def num_registered(self) -> int:
         with self._lock:
             return len(self._registered_clients)
@@ -151,6 +175,8 @@ class AppState:
             self._registered_clients.clear()
             self._dropped_clients.clear()
             self._updates.clear()
+            self.secagg_pending = None
+            self._secagg_recoveries.clear()
         self.expected_clients = 0
         self.current_round = 0
         self.cumulative_epsilon = 0.0
@@ -277,10 +303,24 @@ class UpdateRequest(BaseModel):
     local_accuracy: Optional[float] = None
     epsilon_spent: Optional[float] = 0.0
 
+    # Secure Aggregation metadata.  ``state_dict_b64`` contains the masked,
+    # sample-weighted state dict; ``secagg_b64`` contains the recovery shares
+    # (and participant/session identifiers) serialised with torch.save.
+    secagg_masked: bool = False
+    secagg_b64: Optional[str] = None
+
 
 class SessionStartRequest(BaseModel):
     name: str = "default"
     num_rounds: Optional[int] = None
+
+
+class SecAggRecoveryRequest(BaseModel):
+    """Mask-cancellation shares from a surviving client for a dropped peer."""
+
+    client_id: str
+    round_number: int
+    secagg_b64: str
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +384,7 @@ def _stop_session(db: Session, reason: str, status: str = "failed") -> None:
     APP_STATE.session_stopped = True
     APP_STATE.stop_reason = reason
     APP_STATE.clear_updates()
+    APP_STATE.clear_secagg_state()
 
     session_id = APP_STATE.session_id
     if session_id is not None:
@@ -405,21 +446,133 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
 
         # Build state-dict list from base64 payloads
         client_updates_for_agg: list[dict] = []
-        for u in updates:
-            raw = base64.b64decode(u["state_dict_b64"])
-            buf = io.BytesIO(raw)
-            sd = torch.load(buf, map_location="cpu", weights_only=True)
-            client_updates_for_agg.append(
-                {
+        secagg_enabled = bool(SECAGG_CONFIG.enabled)
+        try:
+            for u in updates:
+                raw = base64.b64decode(u["state_dict_b64"])
+                buf = io.BytesIO(raw)
+                sd = torch.load(buf, map_location="cpu", weights_only=True)
+                entry = {
                     "state_dict": sd,
                     "n_samples": u["n_samples"],
                     "client_id": u["client_id"],
                 }
+                if secagg_enabled:
+                    if not u.get("secagg_masked") or not u.get("secagg_b64"):
+                        raise SecAggError(
+                            f"Client '{u['client_id']}' did not provide SecAgg "
+                            "masked update metadata"
+                        )
+                    meta_buf = io.BytesIO(base64.b64decode(u["secagg_b64"]))
+                    entry["secagg"] = torch.load(
+                        meta_buf, map_location="cpu", weights_only=True
+                    )
+                client_updates_for_agg.append(entry)
+        except Exception as exc:
+            _stop_session(
+                db,
+                f"round {target_round} update decoding failed: {exc}",
+                status="failed",
             )
+            return
 
-        # Aggregate
+        # Aggregate (plain FedAvg, or pairwise-masked SecAgg).
         round_wall_start = APP_STATE.round_start_time or round_start
-        APP_STATE.aggregator.aggregate(client_updates_for_agg)
+        try:
+            if secagg_enabled:
+                participants = set(
+                    client_updates_for_agg[0]["secagg"].get("participants", [])
+                )
+                responded_ids = {
+                    entry["client_id"] for entry in client_updates_for_agg
+                }
+                for entry in client_updates_for_agg:
+                    declared = set(entry["secagg"].get("participants", []))
+                    if declared != participants:
+                        raise SecAggError(
+                            "Clients disagree on the SecAgg participant list"
+                        )
+                if not responded_ids.issubset(participants):
+                    raise SecAggError(
+                        "A responding client is absent from the declared "
+                        "SecAgg participant list"
+                    )
+
+                dropped_secagg = sorted(participants - responded_ids)
+                if dropped_secagg:
+                    pending = APP_STATE.secagg_pending
+                    active_ids = sorted(responded_ids)
+                    if pending is None or pending.get("round") != target_round:
+                        APP_STATE.set_secagg_pending(
+                            {
+                                "round": target_round,
+                                "session_id": APP_STATE.session_id,
+                                "participants": sorted(participants),
+                                "active": active_ids,
+                                "dropped": dropped_secagg,
+                                "deadline": time.time()
+                                + FL_CONFIG.round_timeout_seconds,
+                            }
+                        )
+                        logger.warning(
+                            "SecAgg round %d has dropped client(s) %s; waiting "
+                            "for mask-cancellation shares from %s.",
+                            target_round, dropped_secagg, active_ids,
+                        )
+                        return
+
+                    if time.time() > float(pending.get("deadline", 0.0)):
+                        _stop_session(
+                            db,
+                            f"round {target_round} SecAgg dropout recovery "
+                            f"timed out for {dropped_secagg}",
+                            status="failed",
+                        )
+                        return
+
+                    recoveries = APP_STATE.get_secagg_recoveries()
+                    missing = set(active_ids) - set(recoveries)
+                    if missing:
+                        logger.info(
+                            "SecAgg round %d still waiting for recovery "
+                            "shares from %s.",
+                            target_round, sorted(missing),
+                        )
+                        return
+
+                    recovery_entries = [
+                        {"client_id": cid, "secagg": meta}
+                        for cid, meta in recoveries.items()
+                    ]
+                    corrections = combine_recovery_corrections(
+                        recovery_entries, dropped_secagg
+                    )
+                    APP_STATE.aggregator.aggregate_secagg(
+                        client_updates_for_agg,
+                        dropped_client_ids=dropped_secagg,
+                        recovery_corrections=corrections,
+                    )
+                    APP_STATE.clear_secagg_state()
+                    logger.warning(
+                        "SecAgg recovered dropped client(s) %s for round %d.",
+                        dropped_secagg, target_round,
+                    )
+                else:
+                    APP_STATE.aggregator.aggregate_secagg(
+                        client_updates_for_agg,
+                        dropped_client_ids=[],
+                        recovery_corrections={},
+                    )
+                    APP_STATE.clear_secagg_state()
+            else:
+                APP_STATE.aggregator.aggregate(client_updates_for_agg)
+        except SecAggError as exc:
+            _stop_session(
+                db,
+                f"round {target_round} SecAgg aggregation failed: {exc}",
+                status="failed",
+            )
+            return
         duration = time.time() - round_wall_start
 
         # Evaluate
@@ -614,6 +767,17 @@ def session_status(db: Session = Depends(get_db)) -> dict:
             "num_registered_clients": APP_STATE.num_registered(),
         }
     session = db.query(FLSession).filter_by(id=APP_STATE.session_id).first()
+    pending = APP_STATE.secagg_pending
+    recovery = None
+    if pending is not None:
+        recovery = {
+            "round": pending.get("round"),
+            "session_id": pending.get("session_id"),
+            "participants": list(pending.get("participants", [])),
+            "active": list(pending.get("active", [])),
+            "dropped": list(pending.get("dropped", [])),
+            "deadline": pending.get("deadline"),
+        }
     return {
         "session_id": APP_STATE.session_id,
         "status": session.status if session else "unknown",
@@ -624,6 +788,7 @@ def session_status(db: Session = Depends(get_db)) -> dict:
         "cumulative_epsilon": APP_STATE.cumulative_epsilon,
         "quorum_size": APP_STATE.quorum_size(),
         "stop_reason": APP_STATE.stop_reason,
+        "secagg_recovery": recovery,
     }
 
 
@@ -683,6 +848,12 @@ def get_global_weights() -> dict:
         "round": APP_STATE.current_round,
         "state_dict_b64": base64.b64encode(weights_bytes).decode("utf-8"),
         "is_training_active": APP_STATE.is_training_active(),
+        "secagg": {
+            "enabled": bool(SECAGG_CONFIG.enabled),
+            "session_id": APP_STATE.session_id,
+            "round": APP_STATE.current_round + 1,
+            "participants": APP_STATE.active_client_ids(),
+        },
     }
 
 
@@ -725,6 +896,15 @@ def receive_update(
     if APP_STATE.round_start_time is None:
         APP_STATE.round_start_time = time.time()
 
+    if SECAGG_CONFIG.enabled and not (req.secagg_masked and req.secagg_b64):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Secure Aggregation is enabled on the server; clients must "
+                "submit masked updates with SecAgg recovery metadata."
+            ),
+        )
+
     # Store update
     APP_STATE.add_update(
         req.client_id,
@@ -735,6 +915,8 @@ def receive_update(
             "local_loss": req.local_loss,
             "local_accuracy": req.local_accuracy,
             "epsilon_spent": req.epsilon_spent,
+            "secagg_masked": req.secagg_masked,
+            "secagg_b64": req.secagg_b64,
         },
     )
 
@@ -764,6 +946,76 @@ def receive_update(
         "responded": APP_STATE.num_responded(),
         "registered": APP_STATE.num_registered(),
         "quorum_met": APP_STATE.has_quorum(),
+    }
+
+
+@app.post("/model/secagg/recovery", dependencies=[Depends(verify_auth)])
+def receive_secagg_recovery(
+    req: SecAggRecoveryRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Accept mask-cancellation shares for clients that dropped this round.
+
+    Only surviving clients may submit, and only for the dropped peers
+    advertised in ``/session/status``.  Once every survivor has submitted,
+    the round is aggregated without revealing masks shared among survivors.
+    """
+    if not APP_STATE.is_training_active():
+        raise HTTPException(status_code=400, detail="No active training session.")
+
+    pending = APP_STATE.secagg_pending
+    if pending is None:
+        raise HTTPException(
+            status_code=400, detail="No SecAgg recovery is pending."
+        )
+    if req.round_number != pending.get("round"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Recovery is for round {pending.get('round')}, "
+                f"got {req.round_number}"
+            ),
+        )
+    if req.client_id not in pending.get("active", []):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Client '{req.client_id}' is not an active survivor.",
+        )
+
+    meta_buf = io.BytesIO(base64.b64decode(req.secagg_b64))
+    meta = torch.load(meta_buf, map_location="cpu", weights_only=True)
+    if set(meta.get("participants", [])) != set(pending.get("participants", [])):
+        raise HTTPException(
+            status_code=400,
+            detail="Recovery shares declare a different participant list.",
+        )
+    for drop_id in pending.get("dropped", []):
+        if drop_id not in meta.get("pair_corrections", {}):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Recovery shares missing dropped client '{drop_id}'.",
+            )
+
+    APP_STATE.add_secagg_recovery(req.client_id, meta)
+    logger.info(
+        "SecAgg recovery shares received from %s for round %d (dropped=%s).",
+        req.client_id, req.round_number, pending.get("dropped", []),
+    )
+
+    _try_aggregate(
+        db,
+        APP_STATE.round_start_time or time.time(),
+        timed_out=True,
+    )
+
+    return {
+        "message": "recovery received",
+        "round": req.round_number,
+        "received": len(APP_STATE.get_secagg_recoveries()),
+        "required": len(pending.get("active", [])),
+        "current_round": APP_STATE.current_round,
     }
 
 

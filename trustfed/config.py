@@ -119,6 +119,42 @@ class DataConfig:
 
 
 # ---------------------------------------------------------------------------
+# Secure Aggregation (SecAgg) Settings
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SecAggConfig:
+    """
+    Pairwise-masking Secure Aggregation settings.
+
+    SecAgg is **disabled by default** so the existing plaintext-FedAvg path is
+    fully backward compatible.  When enabled, every client masks its weighted
+    update with deterministic pairwise masks (derived from a shared secret the
+    server does not know) plus an optional zero-sum self-mask.  The server
+    aggregates masked tensors; pairwise masks cancel exactly for surviving
+    clients and precomputed recovery shares compensate for clients that drop.
+    """
+
+    # Master switch (SECAGG_ENABLED=1)
+    enabled: bool = bool(int(os.environ.get("SECAGG_ENABLED", 0)))
+
+    # Shared secret used by clients to derive pairwise mask streams.  The
+    # server never needs this value.  For a real deployment this would be
+    # replaced by per-pair key agreement / a proper secret-sharing protocol.
+    shared_secret: str = os.environ.get(
+        "SECAGG_SHARED_SECRET", "trustfed-secagg-dev-secret-2024"
+    )
+
+    # Add a zero-sum per-client self-mask so a client's own contribution is
+    # hidden even if all pairwise peers collude against it.
+    use_self_mask: bool = bool(int(os.environ.get("SECAGG_SELF_MASK", 1)))
+
+    # Refuse to aggregate fewer than this many active clients.  Masking only
+    # hides individual updates when at least two clients survive.
+    min_clients: int = int(os.environ.get("SECAGG_MIN_CLIENTS", 2))
+
+
+# ---------------------------------------------------------------------------
 # Server / Orchestrator Settings
 # ---------------------------------------------------------------------------
 
@@ -150,6 +186,7 @@ class ServerConfig:
 
 FL_CONFIG = FLConfig()
 DP_CONFIG = DPConfig()
+SECAGG_CONFIG = SecAggConfig()
 MODEL_CONFIG = ModelConfig()
 DATA_CONFIG = DataConfig()
 SERVER_CONFIG = ServerConfig()

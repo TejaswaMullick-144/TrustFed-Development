@@ -18,14 +18,16 @@ import pytest
 import torch
 from fastapi import BackgroundTasks, HTTPException
 
-from trustfed.config import FL_CONFIG, SERVER_CONFIG, DataConfig, DP_CONFIG
+from trustfed.config import FL_CONFIG, SERVER_CONFIG, SECAGG_CONFIG, DataConfig, DP_CONFIG
 from trustfed.data.partitioner import FederatedDataPartitioner
 from trustfed.models.fraud_net import build_model
+from trustfed.privacy.secagg import build_recovery_correction, mask_state_dict
 from trustfed.server.aggregator import FedAvgAggregator
 from trustfed.server.database import create_all_tables, get_engine, get_session_factory
 from trustfed.server.orchestrator import (
     APP_STATE,
     RegisterRequest,
+    SecAggRecoveryRequest,
     SessionStartRequest,
     UpdateRequest,
     _check_round_timeout,
@@ -37,6 +39,7 @@ from trustfed.server.orchestrator import (
     get_summary,
     health_check,
     list_clients,
+    receive_secagg_recovery,
     receive_update,
     register_client,
     session_status,
@@ -434,6 +437,218 @@ class TestOrchestratorGuardrails:
             assert s2["is_training_active"] is False
             assert "privacy budget" in (s2["stop_reason"] or "").lower()
         finally:
+            db.close()
+
+
+# ===========================================================================
+# Secure Aggregation End-to-End Tests
+# ===========================================================================
+
+class TestSecureAggregation:
+
+    @staticmethod
+    def _secagg_update(
+        cid: str,
+        round_number: int,
+        value: float,
+        n_samples: int,
+        participants: list[str],
+        session_id: int,
+    ) -> UpdateRequest:
+        model = build_model()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(value)
+        state_dict = model.state_dict()
+
+        masked = mask_state_dict(
+            state_dict,
+            client_id=cid,
+            n_samples=n_samples,
+            participants=participants,
+            session_id=session_id,
+            round_number=round_number,
+            secret=SECAGG_CONFIG.shared_secret,
+            use_self_mask=SECAGG_CONFIG.use_self_mask,
+        )
+        meta = {
+            "participants": participants,
+            "session_id": session_id,
+            "round": round_number,
+        }
+
+        weights_buf = io.BytesIO()
+        torch.save(masked, weights_buf)
+        meta_buf = io.BytesIO()
+        torch.save(meta, meta_buf)
+
+        return UpdateRequest(
+            client_id=cid,
+            round_number=round_number,
+            state_dict_b64=base64.b64encode(weights_buf.getvalue()).decode("utf-8"),
+            n_samples=n_samples,
+            local_loss=0.4,
+            local_accuracy=0.9,
+            epsilon_spent=0.1,
+            secagg_masked=True,
+            secagg_b64=base64.b64encode(meta_buf.getvalue()).decode("utf-8"),
+        )
+
+    @staticmethod
+    def _secagg_recovery(
+        cid: str,
+        round_number: int,
+        dropped: list[str],
+        participants: list[str],
+        session_id: int,
+        value: float,
+    ) -> SecAggRecoveryRequest:
+        model = build_model()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(value)
+        correction = build_recovery_correction(
+            model.state_dict(),
+            client_id=cid,
+            dropped_client_ids=dropped,
+            participants=participants,
+            session_id=session_id,
+            round_number=round_number,
+            secret=SECAGG_CONFIG.shared_secret,
+            use_self_mask=SECAGG_CONFIG.use_self_mask,
+        )
+        correction.update(
+            {
+                "participants": participants,
+                "session_id": session_id,
+                "round": round_number,
+            }
+        )
+        buf = io.BytesIO()
+        torch.save(correction, buf)
+        return SecAggRecoveryRequest(
+            client_id=cid,
+            round_number=round_number,
+            secagg_b64=base64.b64encode(buf.getvalue()).decode("utf-8"),
+        )
+
+    @staticmethod
+    def _assert_global_value(expected: float, atol: float = 1e-4):
+        sd = APP_STATE.aggregator.global_model.state_dict()
+        for name, tensor in sd.items():
+            if "weight" in name or "bias" in name:
+                assert torch.allclose(
+                    tensor, torch.full_like(tensor, expected), atol=atol
+                ), f"{name}: expected {expected}, got {tensor.mean().item()}"
+
+    def test_secagg_full_round_and_dropout_recovery(
+        self, isolated_orchestrator
+    ):
+        db = isolated_orchestrator()
+        original_enabled = SECAGG_CONFIG.enabled
+        SECAGG_CONFIG.enabled = True
+        try:
+            start = start_session(
+                SessionStartRequest(name="secagg_session", num_rounds=2), db
+            )
+            session_id = start["session_id"]
+
+            for cid in ("bank_A", "bank_B", "bank_C"):
+                register_client(RegisterRequest(client_id=cid, name=cid), db)
+
+            participants = get_global_weights()["secagg"]["participants"]
+            assert participants == ["bank_A", "bank_B", "bank_C"]
+
+            # Round 1: all three masked updates -> exact weighted average.
+            for cid, value, samples in [
+                ("bank_A", 1.0, 300),
+                ("bank_B", 2.0, 200),
+                ("bank_C", 5.0, 100),
+            ]:
+                receive_update(
+                    self._secagg_update(
+                        cid, 1, value, samples, participants, session_id
+                    ),
+                    BackgroundTasks(),
+                    db,
+                )
+
+            assert get_summary(db)["current_round"] == 1
+            self._assert_global_value((300 + 400 + 500) / 600)
+
+            # Round 2: bank_C drops before submitting; A + B recover the sum.
+            for cid, value, samples in [
+                ("bank_A", 2.0, 300),
+                ("bank_B", 4.0, 200),
+            ]:
+                receive_update(
+                    self._secagg_update(
+                        cid, 2, value, samples, participants, session_id
+                    ),
+                    BackgroundTasks(),
+                    db,
+                )
+
+            assert get_summary(db)["current_round"] == 1
+            _try_aggregate(db, time.time(), timed_out=True)
+
+            # The server cannot aggregate until survivors publish recovery
+            # shares for bank_C; it advertises the pending request in status.
+            summary = get_summary(db)
+            assert summary["current_round"] == 1
+            pending = session_status(db)["secagg_recovery"]
+            assert pending is not None
+            assert pending["round"] == 2
+            assert pending["dropped"] == ["bank_C"]
+            assert pending["active"] == ["bank_A", "bank_B"]
+
+            for cid, value in [("bank_A", 2.0), ("bank_B", 4.0)]:
+                receive_secagg_recovery(
+                    self._secagg_recovery(
+                        cid, 2, ["bank_C"], participants, session_id, value
+                    ),
+                    BackgroundTasks(),
+                    db,
+                )
+
+            summary = get_summary(db)
+            assert summary["current_round"] == 2
+            assert summary["dropped_client_ids"] == ["bank_C"]
+            expected = (2.0 * 300 + 4.0 * 200) / 500
+            self._assert_global_value(expected)
+            assert APP_STATE.secagg_pending is None
+        finally:
+            SECAGG_CONFIG.enabled = original_enabled
+            db.close()
+
+    def test_secagg_rejects_unmasked_update_when_enabled(
+        self, isolated_orchestrator
+    ):
+        db = isolated_orchestrator()
+        original_enabled = SECAGG_CONFIG.enabled
+        SECAGG_CONFIG.enabled = True
+        try:
+            start_session(SessionStartRequest(name="secagg_strict", num_rounds=2), db)
+            for cid in ("bank_A", "bank_B"):
+                register_client(RegisterRequest(client_id=cid, name=cid), db)
+
+            plain = UpdateRequest(
+                client_id="bank_A",
+                round_number=1,
+                state_dict_b64=base64.b64encode(
+                    build_model().get_state_bytes()
+                ).decode("utf-8"),
+                n_samples=100,
+                local_loss=0.4,
+                local_accuracy=0.9,
+                epsilon_spent=0.1,
+            )
+            with pytest.raises(HTTPException) as exc:
+                receive_update(plain, BackgroundTasks(), db)
+            assert exc.value.status_code == 400
+            assert "SecAgg" in exc.value.detail
+        finally:
+            SECAGG_CONFIG.enabled = original_enabled
             db.close()
 
 

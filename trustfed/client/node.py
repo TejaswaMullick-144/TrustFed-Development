@@ -24,10 +24,20 @@ import torch.nn as nn
 from opacus.data_loader import DPDataLoader
 from torch.optim import Adam
 
-from trustfed.config import FL_CONFIG, DP_CONFIG, DATA_CONFIG, SERVER_CONFIG
+from trustfed.config import (
+    FL_CONFIG,
+    DP_CONFIG,
+    DATA_CONFIG,
+    SECAGG_CONFIG,
+    SERVER_CONFIG,
+)
 from trustfed.data.partitioner import FederatedDataPartitioner, TransactionDataset
 from trustfed.models.fraud_net import FraudNet, build_model
 from trustfed.privacy.dp_engine import DPEngine
+from trustfed.privacy.secagg import (
+    build_recovery_correction,
+    mask_state_dict,
+)
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -75,6 +85,10 @@ class ClientNode:
 
         # Local model (cloned per round from global weights)
         self.model: FraudNet = build_model()
+
+        # SecAgg context supplied by the server with each weight broadcast.
+        self._secagg_context: dict = {}
+        self._secagg_recovery_sent: set[int] = set()
 
         # DP engine with per-client budget tracker
         self.dp_engine = DPEngine()
@@ -148,6 +162,7 @@ class ClientNode:
                 buf = io.BytesIO(raw)
                 state_dict = torch.load(buf, map_location="cpu", weights_only=True)
                 self.model.load_state_dict(state_dict)
+                self._secagg_context = payload.get("secagg") or {}
                 logger.info(
                     "[%s] Fetched global weights for round %d.",
                     self.client_id, payload.get("round", "?")
@@ -253,9 +268,57 @@ class ClientNode:
     ) -> bool:
         """
         Serialise local model and POST it to the orchestrator.
+
+        When SecAgg is enabled, the model state is sample-weighted and masked
+        with pairwise masks; recovery shares are uploaded alongside it.
         Returns True if accepted, False if stale / rejected.
         """
-        weights_bytes = self.model.get_state_bytes()
+        secagg_b64: Optional[str] = None
+        secagg_masked = False
+
+        if SECAGG_CONFIG.enabled:
+            ctx = self._secagg_context or {}
+            participants = sorted(set(ctx.get("participants") or []))
+            if self.client_id not in participants:
+                participants.append(self.client_id)
+                participants.sort()
+            if len(participants) < 2:
+                raise RuntimeError(
+                    f"[{self.client_id}] SecAgg requires at least 2 "
+                    f"participants, got {participants}"
+                )
+
+            session_id = ctx.get("session_id")
+            secagg_round = int(ctx.get("round") or round_number)
+            n_samples = len(self.train_ds)
+
+            masked_sd = mask_state_dict(
+                self.model.state_dict(),
+                client_id=self.client_id,
+                n_samples=n_samples,
+                participants=participants,
+                session_id=session_id,
+                round_number=secagg_round,
+                secret=SECAGG_CONFIG.shared_secret,
+                use_self_mask=SECAGG_CONFIG.use_self_mask,
+            )
+            meta = {
+                "participants": participants,
+                "session_id": session_id,
+                "round": secagg_round,
+            }
+
+            weights_buf = io.BytesIO()
+            torch.save(masked_sd, weights_buf)
+            weights_bytes = weights_buf.getvalue()
+
+            meta_buf = io.BytesIO()
+            torch.save(meta, meta_buf)
+            secagg_b64 = base64.b64encode(meta_buf.getvalue()).decode("utf-8")
+            secagg_masked = True
+        else:
+            weights_bytes = self.model.get_state_bytes()
+
         state_dict_b64 = base64.b64encode(weights_bytes).decode("utf-8")
 
         payload = {
@@ -266,6 +329,8 @@ class ClientNode:
             "local_loss": round(local_loss, 6),
             "local_accuracy": round(local_accuracy, 6),
             "epsilon_spent": round(eps_spent, 6),
+            "secagg_masked": secagg_masked,
+            "secagg_b64": secagg_b64,
         }
         try:
             resp = requests.post(
@@ -293,6 +358,71 @@ class ClientNode:
                 )
                 return False
             raise
+
+    # ------------------------------------------------------------------
+    # Secure Aggregation dropout recovery
+    # ------------------------------------------------------------------
+
+    def submit_secagg_recovery(self, recovery: dict) -> bool:
+        """
+        Send mask-cancellation shares for clients that dropped this round.
+
+        Called in the status-poll loop when the server advertises a pending
+        ``secagg_recovery`` request.  Only masks with the dropped peers are
+        revealed; masks shared with other survivors stay secret.
+        """
+        round_number = int(recovery.get("round") or 0)
+        dropped = list(recovery.get("dropped") or [])
+        participants = list(recovery.get("participants") or [])
+        session_id = recovery.get("session_id")
+        if not dropped or not participants:
+            return True
+
+        correction = build_recovery_correction(
+            self.model.state_dict(),
+            client_id=self.client_id,
+            dropped_client_ids=dropped,
+            participants=participants,
+            session_id=session_id,
+            round_number=round_number,
+            secret=SECAGG_CONFIG.shared_secret,
+            use_self_mask=SECAGG_CONFIG.use_self_mask,
+        )
+        correction.update(
+            {
+                "participants": participants,
+                "session_id": session_id,
+                "round": round_number,
+            }
+        )
+
+        buf = io.BytesIO()
+        torch.save(correction, buf)
+        payload = {
+            "client_id": self.client_id,
+            "round_number": round_number,
+            "secagg_b64": base64.b64encode(buf.getvalue()).decode("utf-8"),
+        }
+
+        try:
+            resp = requests.post(
+                _server_url("/model/secagg/recovery"),
+                json=payload,
+                headers=_headers(),
+                timeout=60,
+            )
+            resp.raise_for_status()
+            logger.info(
+                "[%s] Submitted SecAgg recovery shares for dropped client(s) %s "
+                "in round %d.",
+                self.client_id, dropped, round_number,
+            )
+            return True
+        except requests.HTTPError as err:
+            logger.warning(
+                "[%s] SecAgg recovery submission failed: %s", self.client_id, err
+            )
+            return False
 
     # ------------------------------------------------------------------
     # Round participation
@@ -406,6 +536,22 @@ class ClientNode:
                         self.register()
                         if srv_session_id is not None:
                             registered_session_id = srv_session_id
+
+                    # Secure Aggregation dropout recovery: when the server
+                    # advertises a pending recovery for a round we survived,
+                    # publish mask-cancellation shares for the dropped peers.
+                    recovery = status.get("secagg_recovery")
+                    if (
+                        SECAGG_CONFIG.enabled
+                        and recovery
+                        and int(recovery.get("round") or 0)
+                        not in self._secagg_recovery_sent
+                        and self.client_id in (recovery.get("active") or [])
+                    ):
+                        if self.submit_secagg_recovery(recovery):
+                            self._secagg_recovery_sent.add(
+                                int(recovery.get("round"))
+                            )
 
                     if srv_status == "completed":
                         if last_round_participated > 0:
