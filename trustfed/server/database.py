@@ -30,6 +30,18 @@ from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
 from trustfed.config import SERVER_CONFIG
 
 
+def utcnow() -> datetime.datetime:
+    """
+    Return the current UTC time as a timezone-aware datetime.
+
+    SQLite stores ``DateTime`` values without an offset, so these timestamps
+    are written as UTC and read back as naive UTC (the same on-disk format as
+    the previous ``datetime.utcnow`` defaults) while avoiding the deprecated
+    ``datetime.utcnow()`` call and the associated SQLAlchemy warning.
+    """
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
 # ---------------------------------------------------------------------------
 # Base
 # ---------------------------------------------------------------------------
@@ -52,8 +64,8 @@ class FLSession(Base):
     status = Column(String(32), nullable=False, default="pending")  # pending|running|completed|failed
     total_rounds = Column(Integer, nullable=False, default=10)
     current_round = Column(Integer, nullable=False, default=0)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     round_logs = relationship("RoundLog", back_populates="session", cascade="all, delete-orphan")
     checkpoints = relationship("Checkpoint", back_populates="session", cascade="all, delete-orphan")
@@ -67,7 +79,7 @@ class ClientNode(Base):
     client_id = Column(String(64), unique=True, nullable=False)
     name = Column(String(128), nullable=True)
     is_active = Column(Boolean, default=True)
-    registered_at = Column(DateTime, default=datetime.datetime.utcnow)
+    registered_at = Column(DateTime, default=utcnow)
     last_seen = Column(DateTime, nullable=True)
 
     updates = relationship("ClientUpdate", back_populates="client", cascade="all, delete-orphan")
@@ -90,7 +102,7 @@ class RoundLog(Base):
     cumulative_epsilon = Column(Float, nullable=True)
     duration_seconds = Column(Float, nullable=True)
     checkpoint_path = Column(String(256), nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     session = relationship("FLSession", back_populates="round_logs")
     client_updates = relationship("ClientUpdate", back_populates="round_log", cascade="all, delete-orphan")
@@ -107,7 +119,7 @@ class ClientUpdate(Base):
     local_loss = Column(Float, nullable=True)
     local_accuracy = Column(Float, nullable=True)
     epsilon_spent = Column(Float, nullable=True)
-    received_at = Column(DateTime, default=datetime.datetime.utcnow)
+    received_at = Column(DateTime, default=utcnow)
 
     round_log = relationship("RoundLog", back_populates="client_updates")
     client = relationship("ClientNode", back_populates="updates")
@@ -121,7 +133,7 @@ class Checkpoint(Base):
     session_id = Column(Integer, ForeignKey("fl_sessions.id"), nullable=False)
     round_number = Column(Integer, nullable=False)
     file_path = Column(String(256), nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     session = relationship("FLSession", back_populates="checkpoints")
 

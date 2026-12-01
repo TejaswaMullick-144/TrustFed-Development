@@ -14,7 +14,6 @@ Responsibilities
 from __future__ import annotations
 
 import base64
-import datetime
 import hmac
 import io
 import logging
@@ -53,6 +52,7 @@ from trustfed.server.database import (
     RoundLog,
     get_db,
     init_db,
+    utcnow,
 )
 
 logger = logging.getLogger(__name__)
@@ -748,7 +748,7 @@ threading.Thread(target=_straggler_watchdog, daemon=True).start()
 @app.get("/health")
 def health_check() -> dict:
     """Liveness probe."""
-    return {"status": "ok", "timestamp": datetime.datetime.utcnow().isoformat()}
+    return {"status": "ok", "timestamp": utcnow().isoformat()}
 
 
 # -- Session management -----------------------------------------------------
@@ -823,14 +823,14 @@ def register_client(req: RegisterRequest, db: Session = Depends(get_db)) -> dict
     """Register a bank node with the orchestrator."""
     existing = db.query(ClientNode).filter_by(client_id=req.client_id).first()
     if existing:
-        existing.last_seen = datetime.datetime.utcnow()
+        existing.last_seen = utcnow()
         existing.is_active = True
         db.commit()
     else:
         node = ClientNode(
             client_id=req.client_id,
             name=req.name or req.client_id,
-            last_seen=datetime.datetime.utcnow(),
+            last_seen=utcnow(),
         )
         db.add(node)
         db.commit()
@@ -947,7 +947,7 @@ def receive_update(
     # Update client last_seen
     node = db.query(ClientNode).filter_by(client_id=req.client_id).first()
     if node:
-        node.last_seen = datetime.datetime.utcnow()
+        node.last_seen = utcnow()
         db.commit()
 
     logger.info(
@@ -1190,7 +1190,7 @@ def export_session_report(
         )
 
     report = {
-        "generated_at": datetime.datetime.utcnow().isoformat(),
+        "generated_at": utcnow().isoformat(),
         "summary": summary,
         "rounds": rounds,
         "client_updates": client_logs,
