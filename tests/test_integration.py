@@ -304,6 +304,9 @@ class TestOrchestratorLifecycle:
             assert s3["current_round"] == 3
             assert s3["status"] == "completed"
             assert s3["latest_checkpoint"] is not None
+            assert 0.0 <= s3["latest_auprc"] <= 1.0
+            assert 0.0 <= s3["latest_auc_roc"] <= 1.0
+            assert "auprc" in s3["latest_metrics"]
 
             rounds = get_round_metrics(db)["rounds"]
             assert [r["clients"] for r in rounds] == [3, 2, 2]
@@ -470,6 +473,49 @@ class TestOrchestratorGuardrails:
             assert "privacy budget" in (s2["stop_reason"] or "").lower()
         finally:
             db.close()
+
+
+# ===========================================================================
+# Reachability / probe routes
+# ===========================================================================
+
+class TestProbeRoutes:
+    """Root redirect and OpenAI-compatible model listing for external probes."""
+
+    def test_root_redirects_to_dashboard(self):
+        from fastapi.testclient import TestClient
+
+        from trustfed.server.orchestrator import app
+
+        client = TestClient(app)
+        response = client.get("/", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == SERVER_CONFIG.dashboard_url
+
+    def test_models_endpoint_requires_api_key_and_lists_model(self):
+        from fastapi.testclient import TestClient
+
+        from trustfed.server.orchestrator import app
+
+        client = TestClient(app)
+
+        # Missing credentials must never return the model list.
+        assert client.get("/v1/models").status_code in (401, 422)
+
+        response = client.get(
+            "/v1/models", headers={"X-API-Key": SERVER_CONFIG.api_secret}
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "object": "list",
+            "data": [
+                {
+                    "id": "trustfed-fraud-detector",
+                    "object": "model",
+                    "owned_by": "trustfed",
+                }
+            ],
+        }
 
 
 # ===========================================================================
@@ -885,3 +931,114 @@ class TestBenchmarkPipeline:
             (out_dir / "baseline_comparison.json").read_text(encoding="utf-8")
         )
         assert "per_seed" in payload["fl_no_dp"]
+
+    def test_benchmark_latest_endpoint(self, tmp_path, monkeypatch):
+        """GET /benchmarks/latest parses artifacts and degrades cleanly."""
+        from trustfed.server.orchestrator import (
+            get_benchmark_plot,
+            get_latest_benchmark,
+        )
+
+        bench_dir = tmp_path / "benchmark_3seed"
+        bench_dir.mkdir()
+        png_bytes = b"\x89PNG\r\n\x1a\nbenchmark-plot"
+        (bench_dir / "privacy_utility_tradeoff.png").write_bytes(png_bytes)
+
+        def entry(label, privacy, epsilon, epsilon_std=0.0):
+            return {
+                "label": label,
+                "privacy": privacy,
+                "noise_multiplier": 1.1 if epsilon > 0 else 0.0,
+                "delta": 1e-5 if epsilon > 0 else 0.0,
+                "seeds": [42, 43, 44],
+                "num_seeds": 3,
+                "loss": 0.25,
+                "loss_std": 0.01,
+                "accuracy": 0.9,
+                "accuracy_std": 0.02,
+                "precision": 0.5,
+                "precision_std": 0.03,
+                "recall": 0.4,
+                "recall_std": 0.04,
+                "f1": 0.44,
+                "f1_std": 0.05,
+                "auc_roc": 0.8,
+                "auc_roc_std": 0.006,
+                "auprc": 0.35,
+                "auprc_std": 0.007,
+                "tp": 100,
+                "tp_std": 2.0,
+                "fp": 20,
+                "fp_std": 1.0,
+                "tn": 880,
+                "tn_std": 5.0,
+                "fn": 15,
+                "fn_std": 0.5,
+                "cumulative_epsilon": epsilon,
+                "cumulative_epsilon_std": epsilon_std,
+                "training_time_s": 1.5,
+                "training_time_s_std": 0.1,
+                "per_seed": {},
+                "all_rounds": [],
+            }
+
+        summary = {
+            "metadata": {
+                "num_clients": 3,
+                "num_rounds": 10,
+                "seeds": [42, 43, 44],
+                "num_seeds": 3,
+                "delta": 1e-5,
+            },
+            "centralised": entry("Centralised (Pooled)", "none", 0.0),
+            "fl_dp_moderate": entry(
+                "TrustFed DP (Moderate, sigma=1.1)",
+                "Local DP (gaussian, sigma=1.1)",
+                7.25,
+                epsilon_std=0.1,
+            ),
+        }
+        (bench_dir / "baseline_comparison.json").write_text(
+            json.dumps(summary), encoding="utf-8"
+        )
+
+        monkeypatch.setattr(SERVER_CONFIG, "benchmark_dir", str(bench_dir))
+        latest = get_latest_benchmark()
+
+        assert latest["available"] is True
+        assert latest["metadata"]["num_seeds"] == 3
+        assert latest["metadata"]["seeds"] == [42, 43, 44]
+
+        methods = {method["key"]: method for method in latest["methods"]}
+        assert set(methods) == {"centralised", "fl_dp_moderate"}
+        assert methods["centralised"]["label"] == "Centralised (Pooled)"
+        assert methods["centralised"]["accuracy"] == pytest.approx(0.9)
+        assert methods["centralised"]["accuracy_std"] == pytest.approx(0.02)
+        assert methods["fl_dp_moderate"]["cumulative_epsilon"] == pytest.approx(7.25)
+        assert methods["fl_dp_moderate"]["cumulative_epsilon_std"] == pytest.approx(0.1)
+        assert methods["fl_dp_moderate"]["tp"] == 100
+
+        assert latest["plots"]["privacy_utility_tradeoff.png"] == (
+            "/benchmarks/plot/privacy_utility_tradeoff.png"
+        )
+        assert "accuracy_f1_rounds.png" not in latest["plots"]
+
+        plot = get_benchmark_plot("privacy_utility_tradeoff.png")
+        assert plot.media_type == "image/png"
+        assert plot.body == png_bytes
+
+        with pytest.raises(HTTPException) as excinfo:
+            get_benchmark_plot("../baseline_comparison.json")
+        assert excinfo.value.status_code == 404
+
+        # A directory with no artifacts yields a friendly empty state rather
+        # than an exception, and does not leak a partial payload.
+        monkeypatch.setattr(
+            SERVER_CONFIG, "benchmark_dir", str(tmp_path / "missing_benchmarks")
+        )
+        empty = get_latest_benchmark()
+        assert empty["available"] is False
+        assert empty["methods"] == []
+        assert empty["plots"] == {}
+        assert "compare_baselines" in empty["message"]
+        assert empty["searched_dirs"]

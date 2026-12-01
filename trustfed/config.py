@@ -174,6 +174,19 @@ class ServerConfig:
     # Directory for model checkpoint (.pt) files
     checkpoint_dir: str = os.environ.get("CHECKPOINT_DIR", "checkpoints")
 
+    # Directory containing benchmark artifacts (baseline_comparison.json and
+    # the generated PNG plots) served read-only by GET /benchmarks/latest.
+    benchmark_dir: str = os.environ.get(
+        "BENCHMARK_DIR", "outputs/benchmark_3seed"
+    )
+
+    # Public URL of the companion monitoring dashboard.  ``GET /`` on the
+    # orchestrator redirects here so root probes get a useful response instead
+    # of a 404.  Point this at the ``--web-port`` used by dashboard/monitor.py.
+    dashboard_url: str = os.environ.get(
+        "DASHBOARD_URL", "http://127.0.0.1:8080/"
+    )
+
     # API shared secret for client authentication.  Override this in every
     # real deployment; empty/whitespace values are rejected by verify_auth().
     api_secret: str = os.environ.get("FL_API_SECRET", "trustfed-secret-2024")

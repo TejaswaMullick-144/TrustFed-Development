@@ -367,12 +367,57 @@ class TestHygieneAndSafety:
         assert "escapeHtml(c.client_id)" in WEB_HTML
         assert "escapeHtml(sh.client_id)" in WEB_HTML
         assert "escapeHtml(r.clients)" in WEB_HTML
+        assert "escapeHtml(r.checkpoint_path)" in WEB_HTML
+        assert "escapeHtml(m.label || m.key)" in WEB_HTML
         # Raw interpolation of untrusted client ids must be gone.
         assert "${c.client_id}" not in WEB_HTML
         assert "${sh.client_id}" not in WEB_HTML
+        assert "${r.checkpoint_path}" not in WEB_HTML
+        assert "${m.label" not in WEB_HTML
         # Session/checkpoint strings are rendered with textContent.
         assert "document.getElementById('session-meta').textContent" in WEB_HTML
         assert "latest_checkpoint" in WEB_HTML
+        # SVG node labels and event log entries use textContent, not HTML.
+        assert "label.textContent = client.id" in WEB_HTML
+        assert "item.textContent =" in WEB_HTML
+
+    def test_dashboard_has_3d_views_and_light_beam_topology(self):
+        """The command-center UI exposes 3D cards, view tabs, and beam hooks."""
+        from dashboard.monitor import WEB_HTML
+
+        # Four switchable views.
+        for view in ("overview", "consortium", "benchmarks", "logs"):
+            assert f'data-view="{view}"' in WEB_HTML
+            assert f'data-view-panel="{view}"' in WEB_HTML
+
+        # Four plain-English KPI cards.
+        for kpi in ("kpi-clients", "kpi-eps", "kpi-auprc", "kpi-auc"):
+            assert f'id="{kpi}"' in WEB_HTML
+
+        # 3D hover-enlarge cards with reduced-motion accessibility.
+        assert "perspective: 1000px" in WEB_HTML
+        assert "transform-style: preserve-3d" in WEB_HTML
+        assert "translateY(-4px) scale(1.045)" in WEB_HTML
+        assert "prefers-reduced-motion: reduce" in WEB_HTML
+
+        # Multi-client topology + manual/automatic light-beam hooks.
+        assert 'id="topology"' in WEB_HTML
+        assert 'id="topology-particles"' in WEB_HTML
+        assert 'id="beam-simulate"' in WEB_HTML
+        assert "function spawnBeamParticle" in WEB_HTML
+        assert "function pulseDirection" in WEB_HTML
+        assert "function simulateBeams" in WEB_HTML
+        assert "function autoBeamFromTelemetry" in WEB_HTML
+        assert "requestAnimationFrame" in WEB_HTML
+
+        # Send (upload) and receive (broadcast) directions plus recovery state.
+        assert "Client → server" in WEB_HTML
+        assert "Server → client" in WEB_HTML
+        assert "light pulse" in WEB_HTML
+        assert "secagg_recovery" in WEB_HTML
+        assert "beam-upload" in WEB_HTML
+        assert "beam-download" in WEB_HTML
+        assert "beam-alert" in WEB_HTML
 
 
 class TestFedAvgAggregator:

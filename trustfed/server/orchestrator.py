@@ -14,24 +14,28 @@ Responsibilities
 from __future__ import annotations
 
 import base64
+import datetime
 import hmac
 import io
+import json
 import logging
 import math
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 import torch
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     f1_score,
     precision_score,
     recall_score,
@@ -94,6 +98,11 @@ class AppState:
         # high-spend client cannot be hidden by low-spend peers.
         self.cumulative_epsilon: float = 0.0
         self.round_epsilon: float = 0.0
+
+        # Metrics from the most recently aggregated round (loss, accuracy,
+        # F1, AUC-ROC, AUPRC).  Cached in memory so dashboards can show an
+        # AUPRC KPI without a database schema change.
+        self.latest_metrics: dict[str, float] = {}
 
         # How many clients the session expects (set at session start).  Quorum
         # is computed against this value, not the number currently registered.
@@ -182,6 +191,7 @@ class AppState:
         self.current_round = 0
         self.cumulative_epsilon = 0.0
         self.round_epsilon = 0.0
+        self.latest_metrics = {}
         self.session_stopped = False
         self.stop_reason = None
         self.round_start_time = None
@@ -391,6 +401,10 @@ def _evaluate_global_model(model: FraudNet) -> dict[str, float]:
         metrics["auc_roc"] = round(roc_auc_score(labels_np, probs), 6)
     except Exception:
         metrics["auc_roc"] = 0.0
+    try:
+        metrics["auprc"] = round(average_precision_score(labels_np, probs), 6)
+    except Exception:
+        metrics["auprc"] = 0.0
     return metrics
 
 
@@ -601,6 +615,7 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
 
         # Evaluate
         metrics = _evaluate_global_model(APP_STATE.aggregator.global_model)
+        APP_STATE.latest_metrics = dict(metrics)
 
         # Server-side privacy budget: worst-case (max) client spend this round.
         epsilons = [float(u.get("epsilon_spent", 0.0) or 0.0) for u in updates]
@@ -744,6 +759,38 @@ threading.Thread(target=_straggler_watchdog, daemon=True).start()
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
+
+@app.get("/", include_in_schema=False)
+def root() -> RedirectResponse:
+    """
+    Send root probes to the companion web dashboard.
+
+    The HTML dashboard is served by ``dashboard/monitor.py`` (GET /) on a
+    separate port; the orchestrator only exposes the REST API.  Redirecting
+    keeps ``GET /`` useful instead of returning a 404.
+    """
+    return RedirectResponse(url=SERVER_CONFIG.dashboard_url, status_code=307)
+
+
+@app.get("/v1/models", dependencies=[Depends(verify_auth)])
+def list_models() -> dict:
+    """
+    OpenAI-compatible model listing for external reachability probes.
+
+    Read-only and auth-protected like the rest of the API.  Returning a valid
+    listing keeps clients that probe ``/v1/models`` from logging 404s.
+    """
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "trustfed-fraud-detector",
+                "object": "model",
+                "owned_by": "trustfed",
+            }
+        ],
+    }
+
 
 @app.get("/health")
 def health_check() -> dict:
@@ -1095,6 +1142,9 @@ def get_summary(db: Session = Depends(get_db)) -> dict:
         "total_rounds": APP_STATE.total_rounds,
         "cumulative_epsilon": APP_STATE.cumulative_epsilon,
         "round_epsilon": APP_STATE.round_epsilon,
+        "latest_metrics": dict(APP_STATE.latest_metrics),
+        "latest_auprc": APP_STATE.latest_metrics.get("auprc"),
+        "latest_auc_roc": APP_STATE.latest_metrics.get("auc_roc"),
         "delta": DP_CONFIG.delta,
         "max_epsilon": DP_CONFIG.max_epsilon,
         "mechanism": DP_CONFIG.mechanism,
@@ -1202,3 +1252,154 @@ def export_session_report(
             "Content-Disposition": f"attachment; filename=trustfed_session_{summary.get('session_id') or 'latest'}.json"
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Benchmark comparison (read-only artifacts)
+# ---------------------------------------------------------------------------
+
+# Final metrics reported by trustfed.benchmarks.compare_baselines.
+BENCHMARK_METRIC_KEYS = [
+    "loss", "accuracy", "precision", "recall", "f1",
+    "auc_roc", "auprc", "tp", "fp", "tn", "fn",
+    "cumulative_epsilon", "training_time_s",
+]
+
+# Only these files may be served; this also prevents path traversal.
+BENCHMARK_PLOTS = {
+    "privacy_utility_tradeoff.png",
+    "accuracy_f1_rounds.png",
+}
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _benchmark_candidates() -> list[Path]:
+    """
+    Directories searched for ``baseline_comparison.json``, in order.
+
+    ``SERVER_CONFIG.benchmark_dir`` may be absolute or relative to the project
+    root.  Its parent directory is used as a fallback, which is ``outputs/``
+    for the default ``outputs/benchmark_3seed`` location.
+    """
+    configured = Path(SERVER_CONFIG.benchmark_dir).expanduser()
+    if not configured.is_absolute():
+        configured = _PROJECT_ROOT / configured
+
+    candidates: list[Path] = []
+    for path in (configured, configured.parent):
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def _find_latest_benchmark() -> Optional[Path]:
+    """Return the newest discoverable ``baseline_comparison.json`` path."""
+    for directory in _benchmark_candidates():
+        candidate = directory / "baseline_comparison.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@app.get("/benchmarks/latest", dependencies=[Depends(verify_auth)])
+def get_latest_benchmark() -> dict:
+    """
+    Read the latest benchmark summary written by ``compare_baselines``.
+
+    Returns a structured empty state (``available: false``) when no artifacts
+    exist instead of failing, so dashboards can render a friendly message.
+    """
+    searched = [str(path) for path in _benchmark_candidates()]
+    json_path = _find_latest_benchmark()
+
+    if json_path is None:
+        return {
+            "available": False,
+            "message": (
+                "No benchmark artifacts found. Run "
+                "`python -m trustfed.benchmarks.compare_baselines` first."
+            ),
+            "searched_dirs": searched,
+            "metadata": {},
+            "methods": [],
+            "plots": {},
+        }
+
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not parse benchmark summary at {json_path}: {exc}",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unexpected benchmark summary format at {json_path}",
+        )
+
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    methods: list[dict[str, Any]] = []
+    for key, entry in payload.items():
+        if key == "metadata" or not isinstance(entry, dict):
+            continue
+        summary: dict[str, Any] = {
+            "key": key,
+            "label": entry.get("label", key),
+            "privacy": entry.get("privacy"),
+            "noise_multiplier": entry.get("noise_multiplier", 0.0),
+            "delta": entry.get("delta", 0.0),
+            "seeds": entry.get("seeds", []),
+            "num_seeds": entry.get(
+                "num_seeds", len(entry.get("seeds", [])) or 1
+            ),
+        }
+        for metric in BENCHMARK_METRIC_KEYS:
+            summary[metric] = entry.get(metric)
+            std_key = f"{metric}_std"
+            if std_key in entry:
+                summary[std_key] = entry[std_key]
+        methods.append(summary)
+
+    artifact_dir = json_path.parent
+    plots = {
+        name: f"/benchmarks/plot/{name}"
+        for name in sorted(BENCHMARK_PLOTS)
+        if (artifact_dir / name).is_file()
+    }
+
+    return {
+        "available": True,
+        "message": "ok",
+        "benchmark_dir": str(artifact_dir),
+        "json_path": str(json_path),
+        "generated_at": datetime.datetime.fromtimestamp(
+            json_path.stat().st_mtime, tz=datetime.timezone.utc
+        ).isoformat(),
+        "searched_dirs": searched,
+        "metadata": metadata,
+        "methods": methods,
+        "plots": plots,
+    }
+
+
+@app.get("/benchmarks/plot/{name}", dependencies=[Depends(verify_auth)])
+def get_benchmark_plot(name: str) -> Response:
+    """Serve an allow-listed benchmark plot from the latest artifact directory."""
+    if name not in BENCHMARK_PLOTS:
+        raise HTTPException(status_code=404, detail="Unknown benchmark plot")
+
+    json_path = _find_latest_benchmark()
+    if json_path is None:
+        raise HTTPException(status_code=404, detail="No benchmark artifacts found")
+
+    plot_path = json_path.parent / name
+    if not plot_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Plot {name} not found")
+
+    return Response(content=plot_path.read_bytes(), media_type="image/png")
