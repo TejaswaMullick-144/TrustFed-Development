@@ -17,6 +17,7 @@ import base64
 import datetime
 import io
 import logging
+import math
 import os
 import threading
 import time
@@ -82,16 +83,33 @@ class AppState:
         self._lock = threading.Lock()
         self._agg_lock = threading.Lock()
 
-        # Cumulative epsilon (across all clients, averaged)
+        # Cumulative epsilon tracked server-side across a session.  This is the
+        # worst-case (max) per-round client spend, not an average, so a single
+        # high-spend client cannot be hidden by low-spend peers.
         self.cumulative_epsilon: float = 0.0
+        self.round_epsilon: float = 0.0
 
-        # How many clients the session was started with (set at session start)
+        # How many clients the session expects (set at session start).  Quorum
+        # is computed against this value, not the number currently registered.
         self.expected_clients: int = 0
+
+        # Set when the session is terminated early (quorum failure, budget cap).
+        self.session_stopped: bool = False
+        self.stop_reason: Optional[str] = None
 
     def register_client(self, client_id: str) -> None:
         with self._lock:
             self._registered_clients.add(client_id)
+            # Explicit (re-)registration is the only way out of the dropped set.
             self._dropped_clients.discard(client_id)
+
+    def is_registered(self, client_id: str) -> bool:
+        with self._lock:
+            return client_id in self._registered_clients
+
+    def is_dropped(self, client_id: str) -> bool:
+        with self._lock:
+            return client_id in self._dropped_clients
 
     def add_update(self, client_id: str, update: dict) -> None:
         with self._lock:
@@ -121,6 +139,27 @@ class AppState:
         with self._lock:
             return sorted(self._dropped_clients)
 
+    def reset_for_new_session(self) -> None:
+        """
+        Clear per-session membership and round state.
+
+        Registered clients belong to a single session: old registrations must
+        not leak into a new one.  Clients are expected to re-register when they
+        observe a new session id (the client node does this automatically).
+        """
+        with self._lock:
+            self._registered_clients.clear()
+            self._dropped_clients.clear()
+            self._updates.clear()
+        self.expected_clients = 0
+        self.current_round = 0
+        self.cumulative_epsilon = 0.0
+        self.round_epsilon = 0.0
+        self.session_stopped = False
+        self.stop_reason = None
+        self.round_start_time = None
+        self.latest_checkpoint = None
+
     def mark_stragglers_dropped(self, responded_ids: set[str]) -> list[str]:
         """Move active clients that missed the round deadline to dropped set."""
         with self._lock:
@@ -134,26 +173,43 @@ class AppState:
         with self._lock:
             return len(self._updates)
 
+    def quorum_size(self) -> int:
+        """
+        Number of client updates required to advance a round.
+
+        Quorum is ``ceil(min_client_fraction * expected_clients)`` with a hard
+        floor of 2: a single client must never be able to satisfy quorum.
+        """
+        expected = self.expected_clients
+        if expected <= 0:
+            expected = len(self._registered_clients) + len(self._dropped_clients)
+        if expected <= 0:
+            return 2
+        required = math.ceil(self.aggregator.fl_cfg.min_client_fraction * expected)
+        return max(2, required)
+
     def has_quorum(self) -> bool:
+        """True when enough distinct clients responded and at least 2 did."""
         with self._lock:
-            total_known = len(self._registered_clients) + len(self._dropped_clients)
             responded = len(self._updates)
-        return self.aggregator.has_quorum(responded, total_known)
+        return responded >= self.quorum_size()
 
     def all_clients_responded(self) -> bool:
         """
-        True when at least min(2, FL_CONFIG.num_clients) clients are registered
-        and every active registered client has submitted an update this round.
+        True when at least 2 clients are registered and every active registered
+        client has submitted an update this round.
         """
         with self._lock:
-            min_required = min(2, FL_CONFIG.num_clients)
-            if len(self._registered_clients) < min_required:
+            if len(self._registered_clients) < 2:
+                return False
+            if len(self._updates) < 2:
                 return False
             return len(self._updates) >= len(self._registered_clients)
 
     def is_training_active(self) -> bool:
         return (
             self.session_id is not None
+            and not self.session_stopped
             and self.current_round < self.total_rounds
         )
 
@@ -275,6 +331,32 @@ def _evaluate_global_model(model: FraudNet) -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
+# Session termination helper
+# ---------------------------------------------------------------------------
+
+def _stop_session(db: Session, reason: str, status: str = "failed") -> None:
+    """
+    Terminate the active session early and stop any further training.
+
+    Persists the terminal status (``failed`` by default) and clears pending
+    round state so the straggler watchdog does not keep retrying forever.
+    """
+    APP_STATE.session_stopped = True
+    APP_STATE.stop_reason = reason
+    APP_STATE.clear_updates()
+
+    session_id = APP_STATE.session_id
+    if session_id is not None:
+        session_obj = db.query(FLSession).filter_by(id=session_id).first()
+        if session_obj is not None and session_obj.status == "running":
+            session_obj.status = status
+            session_obj.current_round = APP_STATE.current_round
+            db.commit()
+
+    logger.error("Session %s stopped (%s): %s", session_id, status, reason)
+
+
+# ---------------------------------------------------------------------------
 # Background task: attempt aggregation
 # ---------------------------------------------------------------------------
 
@@ -282,28 +364,44 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
     """
     Attempt FedAvg aggregation.  Called after each client update and
     also by the straggler-timeout background task.
+
+    On timeout, the round either proceeds with the responding quorum (marking
+    stragglers dropped) or — if quorum cannot be met — the session is marked
+    failed instead of waiting forever.
     """
     with APP_STATE._agg_lock:
         if not APP_STATE.is_training_active():
             return
 
         updates = APP_STATE.get_updates()
-        if not updates or not APP_STATE.has_quorum():
-            return  # wait for more clients
-
         target_round = APP_STATE.current_round + 1
+
         if timed_out:
+            if not APP_STATE.has_quorum():
+                _stop_session(
+                    db,
+                    f"round {target_round} timed out with "
+                    f"{len(updates)}/{APP_STATE.num_registered()} responses; "
+                    f"quorum of {APP_STATE.quorum_size()} not met",
+                    status="failed",
+                )
+                return
+
             responded_ids = {u["client_id"] for u in updates}
             dropped = APP_STATE.mark_stragglers_dropped(responded_ids)
             if dropped:
                 logger.warning(
-                    "Client(s) %s missed round %d deadline — marked dropped; continuing with %d active client(s).",
+                    "Client(s) %s missed round %d deadline — marked dropped; "
+                    "continuing with %d active client(s).",
                     dropped, target_round, APP_STATE.num_registered(),
                 )
                 for cid in dropped:
                     node = db.query(ClientNode).filter_by(client_id=cid).first()
                     if node:
                         node.is_active = False
+
+        if not updates or not APP_STATE.has_quorum():
+            return  # wait for more clients
 
         # Build state-dict list from base64 payloads
         client_updates_for_agg: list[dict] = []
@@ -327,10 +425,12 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
         # Evaluate
         metrics = _evaluate_global_model(APP_STATE.aggregator.global_model)
 
-        # Update epsilon
-        epsilons = [u.get("epsilon_spent", 0.0) or 0.0 for u in updates]
-        round_epsilon = float(np.mean(epsilons)) if epsilons else 0.0
+        # Server-side privacy budget: worst-case (max) client spend this round.
+        epsilons = [float(u.get("epsilon_spent", 0.0) or 0.0) for u in updates]
+        round_epsilon = max(epsilons) if epsilons else 0.0
+        APP_STATE.round_epsilon = round_epsilon
         APP_STATE.cumulative_epsilon += round_epsilon
+        budget_exceeded = APP_STATE.cumulative_epsilon > DP_CONFIG.max_epsilon
 
         # Checkpoint
         ckpt_path = APP_STATE.aggregator.save_checkpoint(metadata=metrics)
@@ -368,7 +468,9 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
         session_obj = db.query(FLSession).filter_by(id=APP_STATE.session_id).first()
         if session_obj:
             session_obj.current_round = target_round
-            if target_round >= APP_STATE.total_rounds:
+            if budget_exceeded:
+                session_obj.status = "failed"
+            elif target_round >= APP_STATE.total_rounds:
                 session_obj.status = "completed"
 
         db.add(Checkpoint(
@@ -385,45 +487,76 @@ def _try_aggregate(db: Session, round_start: float, timed_out: bool = False) -> 
         APP_STATE.round_start_time = time.time()
 
         logger.info(
-            "Round %d complete | loss=%.4f acc=%.4f f1=%.4f ε=%.4f",
+            "Round %d complete | loss=%.4f acc=%.4f f1=%.4f ε_round=%.4f ε_cum=%.4f",
             target_round, metrics["loss"], metrics["accuracy"],
-            metrics["f1"], APP_STATE.cumulative_epsilon,
+            metrics["f1"], round_epsilon, APP_STATE.cumulative_epsilon,
         )
+
+        if budget_exceeded:
+            _stop_session(
+                db,
+                f"privacy budget exceeded: cumulative ε "
+                f"{APP_STATE.cumulative_epsilon:.4f} > "
+                f"max {DP_CONFIG.max_epsilon:.4f}",
+                status="failed",
+            )
 
 
 # ---------------------------------------------------------------------------
 # Background straggler watchdog
 # ---------------------------------------------------------------------------
 
+def _check_round_timeout(db: Session, now: Optional[float] = None) -> bool:
+    """
+    Single watchdog tick.  Returns True if the timeout was handled.
+
+    Aggregates when a quorum of clients has responded; otherwise marks the
+    session failed so it cannot stay ``running`` forever.
+    """
+    if not APP_STATE.is_training_active():
+        return False
+    if APP_STATE.round_start_time is None:
+        return False
+
+    now = time.time() if now is None else now
+    elapsed = now - APP_STATE.round_start_time
+    if elapsed < FL_CONFIG.round_timeout_seconds:
+        return False
+
+    if APP_STATE.has_quorum():
+        logger.warning(
+            "Round timeout (%.1fs elapsed) — aggregating %d/%d clients.",
+            elapsed, APP_STATE.num_responded(), APP_STATE.num_registered(),
+        )
+        _try_aggregate(db, APP_STATE.round_start_time, timed_out=True)
+    else:
+        _stop_session(
+            db,
+            f"round {APP_STATE.current_round + 1} timed out after "
+            f"{elapsed:.1f}s with {APP_STATE.num_responded()} response(s); "
+            f"quorum of {APP_STATE.quorum_size()} not met",
+            status="failed",
+        )
+    return True
+
+
 def _straggler_watchdog() -> None:
     """
-    Background thread: checks every 2 s and forces aggregation (or marks a
-    stalled session failed if quorum cannot be met) once the round timeout elapses.
+    Background thread: checks every 2 s and forces aggregation, or fails the
+    session when quorum cannot be met, once the round timeout elapses.
     """
-    import time
     from trustfed.server.database import get_session_factory, get_engine
     Session = get_session_factory(get_engine())
 
     while True:
         time.sleep(2)
-        if not APP_STATE.is_training_active():
-            continue
-        if APP_STATE.round_start_time is None:
-            continue
-        elapsed = time.time() - APP_STATE.round_start_time
-        if elapsed >= FL_CONFIG.round_timeout_seconds:
-            responded = APP_STATE.num_responded()
-            registered = APP_STATE.num_registered()
-            if responded > 0 and APP_STATE.has_quorum():
-                logger.warning(
-                    "Round timeout (%.1fs elapsed) — aggregating %d/%d clients.",
-                    elapsed, responded, registered,
-                )
-                db = Session()
-                try:
-                    _try_aggregate(db, APP_STATE.round_start_time, timed_out=True)
-                finally:
-                    db.close()
+        db = Session()
+        try:
+            _check_round_timeout(db)
+        except Exception:  # pragma: no cover - defensive for daemon thread
+            logger.exception("Straggler watchdog tick failed")
+        finally:
+            db.close()
 
 
 threading.Thread(target=_straggler_watchdog, daemon=True).start()
@@ -452,21 +585,19 @@ def start_session(req: SessionStartRequest, db: Session = Depends(get_db)) -> di
 
     APP_STATE.session_id = session.id
     APP_STATE.session_name = req.name
-    APP_STATE.current_round = 0
     APP_STATE.total_rounds = num_rounds
-    APP_STATE.cumulative_epsilon = 0.0
-    APP_STATE.latest_checkpoint = None
-    APP_STATE.clear_updates()
-    APP_STATE.round_start_time = time.time()
-    with APP_STATE._lock:
-        # Restore any previously dropped clients into active pool if they reconnect
-        APP_STATE._dropped_clients.clear()
 
-    # Reset global model for this new session (preserve already-registered clients)
+    # Clear ALL per-session membership and round state.  Registrations from a
+    # previous session must not count towards this session's quorum; clients
+    # re-register when they detect the new session id.
+    APP_STATE.reset_for_new_session()
+
+    # Reset global model for this new session.
     APP_STATE.aggregator = FedAvgAggregator()
 
-    # Set expected clients from config (can be overridden per-session)
+    # Quorum denominator for this session (can be overridden per-session).
     APP_STATE.expected_clients = FL_CONFIG.num_clients
+    APP_STATE.round_start_time = time.time()
 
     logger.info("Session %d started: %s (%d rounds)", session.id, req.name, num_rounds)
     return {"session_id": session.id, "name": req.name, "num_rounds": num_rounds}
@@ -489,6 +620,8 @@ def session_status(db: Session = Depends(get_db)) -> dict:
         "num_registered_clients": APP_STATE.num_registered(),
         "num_responded_this_round": APP_STATE.num_responded(),
         "cumulative_epsilon": APP_STATE.cumulative_epsilon,
+        "quorum_size": APP_STATE.quorum_size(),
+        "stop_reason": APP_STATE.stop_reason,
     }
 
 
@@ -573,8 +706,20 @@ def receive_update(
             detail=f"Stale update: expected round {APP_STATE.current_round + 1}, got {req.round_number}",
         )
 
+    # A dropped client must not silently rejoin just by submitting an update.
+    # Only an explicit /client/register call can clear its dropped status.
+    if APP_STATE.is_dropped(req.client_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Client '{req.client_id}' was dropped for missing a round "
+                "deadline; re-register before sending updates."
+            ),
+        )
+
     # Ensure sender is counted in registered clients
-    APP_STATE.register_client(req.client_id)
+    if not APP_STATE.is_registered(req.client_id):
+        APP_STATE.register_client(req.client_id)
     if APP_STATE.round_start_time is None:
         APP_STATE.round_start_time = time.time()
 
@@ -671,15 +816,19 @@ def get_summary(db: Session = Depends(get_db)) -> dict:
         "current_round": APP_STATE.current_round,
         "total_rounds": APP_STATE.total_rounds,
         "cumulative_epsilon": APP_STATE.cumulative_epsilon,
+        "round_epsilon": APP_STATE.round_epsilon,
         "delta": DP_CONFIG.delta,
         "max_epsilon": DP_CONFIG.max_epsilon,
         "mechanism": DP_CONFIG.mechanism,
         "registered_clients": APP_STATE.num_registered(),
+        "expected_clients": APP_STATE.expected_clients,
+        "quorum_size": APP_STATE.quorum_size(),
         "dropped_clients": APP_STATE.num_dropped(),
         "active_client_ids": APP_STATE.active_client_ids(),
         "dropped_client_ids": APP_STATE.dropped_client_ids(),
         "responded_this_round": APP_STATE.num_responded(),
         "is_training_active": APP_STATE.is_training_active(),
+        "stop_reason": APP_STATE.stop_reason,
         "latest_checkpoint": APP_STATE.latest_checkpoint,
         "non_iid_partitions": APP_STATE.partitioner.client_data_summary(),
     }

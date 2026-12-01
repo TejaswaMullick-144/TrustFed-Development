@@ -18,7 +18,7 @@ import pytest
 import torch
 from fastapi import BackgroundTasks, HTTPException
 
-from trustfed.config import FL_CONFIG, SERVER_CONFIG, DataConfig
+from trustfed.config import FL_CONFIG, SERVER_CONFIG, DataConfig, DP_CONFIG
 from trustfed.data.partitioner import FederatedDataPartitioner
 from trustfed.models.fraud_net import build_model
 from trustfed.server.aggregator import FedAvgAggregator
@@ -28,6 +28,7 @@ from trustfed.server.orchestrator import (
     RegisterRequest,
     SessionStartRequest,
     UpdateRequest,
+    _check_round_timeout,
     _try_aggregate,
     export_session_report,
     get_client_metrics,
@@ -69,14 +70,9 @@ def isolated_orchestrator(tmp_path):
     # Reset APP_STATE cleanly
     APP_STATE.session_id = None
     APP_STATE.session_name = "default"
-    APP_STATE.current_round = 0
-    APP_STATE.latest_checkpoint = None
-    APP_STATE.cumulative_epsilon = 0.0
+    APP_STATE.total_rounds = FL_CONFIG.num_rounds
+    APP_STATE.reset_for_new_session()
     APP_STATE.aggregator = FedAvgAggregator()
-    APP_STATE.clear_updates()
-    with APP_STATE._lock:
-        APP_STATE._registered_clients.clear()
-        APP_STATE._dropped_clients.clear()
 
     yield db_mod._SessionLocal
 
@@ -175,21 +171,23 @@ class TestOrchestratorLifecycle:
             assert health_check()["status"] == "ok"
             assert session_status(db)["status"] == "no_active_session"
 
-            # Register 3 independent bank nodes
+            # Start 3-round session first: registrations are per-session now.
+            start_res = start_session(SessionStartRequest(name="integration_3banks", num_rounds=3), db)
+            assert start_res["num_rounds"] == 3
+
+            # Register 3 independent bank nodes inside the session
             for cid, name in [("bank_A", "Alpha Bank"), ("bank_B", "Beta Bank"), ("bank_C", "Gamma Bank")]:
                 res = register_client(RegisterRequest(client_id=cid, name=name), db)
                 assert res["client_id"] == cid
 
             assert len(list_clients(db)["clients"]) == 3
 
-            # Start 3-round session
-            start_res = start_session(SessionStartRequest(name="integration_3banks", num_rounds=3), db)
-            assert start_res["num_rounds"] == 3
-
             summary = get_summary(db)
             assert summary["status"] == "running"
             assert summary["registered_clients"] == 3
             assert summary["dropped_clients"] == 0
+            assert summary["expected_clients"] == 3
+            assert summary["quorum_size"] == 2
 
             # Verify global weights broadcast
             gw = get_global_weights()
@@ -217,7 +215,9 @@ class TestOrchestratorLifecycle:
 
             s1 = get_summary(db)
             assert s1["current_round"] == 1
-            assert abs(s1["cumulative_epsilon"] - 0.40) < 1e-5
+            # Server tracks worst-case (max) client spend, not the mean.
+            assert abs(s1["cumulative_epsilon"] - 0.50) < 1e-5
+            assert abs(s1["round_epsilon"] - 0.50) < 1e-5
 
             # Round 2: bank_C drops out; only bank_A and bank_B respond
             round2_resps = []
@@ -283,6 +283,156 @@ class TestOrchestratorLifecycle:
             exp_csv = export_session_report(format="csv", db=db)
             rows = list(csv.reader(io.StringIO(exp_csv.body.decode("utf-8"))))
             assert len(rows) == 4  # header + 3 rounds
+        finally:
+            db.close()
+
+
+# ===========================================================================
+# Orchestration Guardrail Tests (quorum, dropout, reset, timeout, budget)
+# ===========================================================================
+
+class TestOrchestratorGuardrails:
+
+    @staticmethod
+    def _weights_b64() -> str:
+        return base64.b64encode(build_model().get_state_bytes()).decode("utf-8")
+
+    @staticmethod
+    def _update(cid: str, round_number: int, eps: float = 0.1) -> UpdateRequest:
+        return UpdateRequest(
+            client_id=cid,
+            round_number=round_number,
+            state_dict_b64=TestOrchestratorGuardrails._weights_b64(),
+            n_samples=100,
+            local_loss=0.4,
+            local_accuracy=0.9,
+            epsilon_spent=eps,
+        )
+
+    def _start_and_register(self, db, clients, num_rounds=3):
+        start_session(SessionStartRequest(name="guardrails", num_rounds=num_rounds), db)
+        for cid in clients:
+            register_client(RegisterRequest(client_id=cid, name=cid), db)
+
+    def test_quorum_requires_two_clients_and_uses_expected_clients(
+        self, isolated_orchestrator
+    ):
+        db = isolated_orchestrator()
+        try:
+            self._start_and_register(db, ["bank_A", "bank_B", "bank_C"])
+
+            # One response is never enough, even if only one client is registered.
+            receive_update(self._update("bank_A", 1), BackgroundTasks(), db)
+            assert APP_STATE.has_quorum() is False
+            assert get_summary(db)["quorum_size"] == 2
+
+            # Second response reaches quorum (2 of 3 expected, min_fraction=0.5).
+            r = receive_update(self._update("bank_B", 1), BackgroundTasks(), db)
+            assert r["quorum_met"] is True
+        finally:
+            db.close()
+
+    def test_single_registered_client_cannot_satisfy_quorum(
+        self, isolated_orchestrator
+    ):
+        db = isolated_orchestrator()
+        try:
+            self._start_and_register(db, ["bank_A"])
+            r = receive_update(self._update("bank_A", 1), BackgroundTasks(), db)
+            assert r["responded"] == 1
+            assert r["quorum_met"] is False
+            assert get_summary(db)["current_round"] == 0
+        finally:
+            db.close()
+
+    def test_dropped_client_cannot_rejoin_via_update(self, isolated_orchestrator):
+        db = isolated_orchestrator()
+        try:
+            self._start_and_register(db, ["bank_A", "bank_B", "bank_C"])
+
+            # Simulate bank_C missing a deadline: A and B are the responders.
+            for cid in ("bank_A", "bank_B"):
+                receive_update(self._update(cid, 1), BackgroundTasks(), db)
+            _try_aggregate(db, time.time(), timed_out=True)
+
+            assert APP_STATE.is_dropped("bank_C") is True
+
+            # A dropped client cannot silently clear its status by posting.
+            with pytest.raises(HTTPException) as exc:
+                receive_update(self._update("bank_C", 2), BackgroundTasks(), db)
+            assert exc.value.status_code == 409
+            assert APP_STATE.is_dropped("bank_C") is True
+            assert "bank_C" not in APP_STATE.active_client_ids()
+        finally:
+            db.close()
+
+    def test_starting_new_session_clears_registrations(self, isolated_orchestrator):
+        db = isolated_orchestrator()
+        try:
+            self._start_and_register(db, ["bank_A", "bank_B", "bank_C"])
+            assert APP_STATE.num_registered() == 3
+
+            start_session(SessionStartRequest(name="next_session", num_rounds=2), db)
+
+            assert APP_STATE.num_registered() == 0
+            assert APP_STATE.num_dropped() == 0
+            assert APP_STATE.current_round == 0
+            assert APP_STATE.cumulative_epsilon == 0.0
+            summary = get_summary(db)
+            assert summary["registered_clients"] == 0
+            assert summary["current_round"] == 0
+        finally:
+            db.close()
+
+    def test_timeout_without_quorum_fails_session(self, isolated_orchestrator):
+        db = isolated_orchestrator()
+        try:
+            self._start_and_register(db, ["bank_A", "bank_B", "bank_C"])
+
+            # Only one client responds, so quorum (2) can never be met.
+            receive_update(self._update("bank_A", 1), BackgroundTasks(), db)
+            assert APP_STATE.has_quorum() is False
+
+            APP_STATE.round_start_time = time.time() - (
+                FL_CONFIG.round_timeout_seconds + 5
+            )
+            handled = _check_round_timeout(db, now=time.time())
+
+            assert handled is True
+            summary = get_summary(db)
+            assert summary["status"] == "failed"
+            assert summary["is_training_active"] is False
+            assert summary["stop_reason"]
+            assert APP_STATE.is_training_active() is False
+        finally:
+            db.close()
+
+    def test_privacy_budget_uses_worst_case_and_stops_session(
+        self, isolated_orchestrator, monkeypatch
+    ):
+        db = isolated_orchestrator()
+        try:
+            monkeypatch.setattr(DP_CONFIG, "max_epsilon", 0.75)
+            self._start_and_register(db, ["bank_A", "bank_B", "bank_C"])
+
+            # Round 1: worst-case spend = 0.50, still within budget.
+            for cid, eps in [("bank_A", 0.10), ("bank_B", 0.50), ("bank_C", 0.20)]:
+                receive_update(self._update(cid, 1, eps), BackgroundTasks(), db)
+
+            s1 = get_summary(db)
+            assert s1["current_round"] == 1
+            assert abs(s1["cumulative_epsilon"] - 0.50) < 1e-5
+            assert s1["status"] == "running"
+
+            # Round 2: worst-case spend = 0.40 -> cumulative 0.90 > cap.
+            for cid, eps in [("bank_A", 0.10), ("bank_B", 0.40), ("bank_C", 0.20)]:
+                receive_update(self._update(cid, 2, eps), BackgroundTasks(), db)
+
+            s2 = get_summary(db)
+            assert abs(s2["cumulative_epsilon"] - 0.90) < 1e-5
+            assert s2["status"] == "failed"
+            assert s2["is_training_active"] is False
+            assert "privacy budget" in (s2["stop_reason"] or "").lower()
         finally:
             db.close()
 
