@@ -16,8 +16,9 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from opacus.accountants import RDPAccountant
 
-from trustfed.config import DPConfig, FLConfig, ModelConfig, DataConfig
+from trustfed.config import DPConfig, FLConfig, ModelConfig, DataConfig, FL_CONFIG
 from trustfed.models.fraud_net import FraudNet, build_model
 from trustfed.privacy.dp_engine import (
     DPEngine,
@@ -167,6 +168,143 @@ class TestDPEngine:
         for name in global_sd:
             assert torch.allclose(updated[name].float(), local_sd[name].float(), atol=1e-4), \
                 f"Apply delta mismatch for {name}"
+
+    # ------------------------------------------------------------------
+    # DP-SGD (per-sample clipping + RDP accounting)
+    # ------------------------------------------------------------------
+
+    def _make_batch(self, batch_size: int = 6):
+        x = torch.randn(batch_size, 30)
+        y = torch.randint(0, 2, (batch_size,)).float()
+        return x, y
+
+    def test_per_sample_gradients_have_batch_dimension(self):
+        engine = DPEngine(DPConfig(max_grad_norm=0.5))
+        model = build_model()
+        x, y = self._make_batch(6)
+
+        per_sample = engine.compute_per_sample_gradients(model, x, y)
+
+        assert per_sample, "No per-sample gradients were produced"
+        for name, grad in per_sample.items():
+            assert grad.shape[0] == 6, f"{name} missing per-sample dimension"
+            assert torch.isfinite(grad).all(), f"{name} contains non-finite values"
+
+    def test_per_sample_clipping_bounds_each_example(self):
+        bound = 0.05
+        engine = DPEngine(DPConfig(max_grad_norm=bound))
+        model = build_model()
+        x, y = self._make_batch(6)
+
+        per_sample = engine.compute_per_sample_gradients(model, x, y)
+        clipped, factors, pre_clip_norms = engine.clip_per_sample_gradients(per_sample)
+
+        # Recompute each example's global gradient norm after clipping.
+        for sample_idx in range(6):
+            squared_norm = sum(
+                grad[sample_idx].double().pow(2).sum().item()
+                for grad in clipped.values()
+            )
+            norm = math.sqrt(squared_norm)
+            assert norm <= bound + 1e-4, (
+                f"Sample {sample_idx} norm {norm:.6f} exceeds clip bound {bound}"
+            )
+
+        assert factors.shape == (6,)
+        assert pre_clip_norms.shape == (6,)
+        assert torch.all((factors >= 0.0) & (factors <= 1.0))
+
+    def test_privatize_gradients_matches_clipped_mean_without_noise(self):
+        cfg = DPConfig(max_grad_norm=0.5, noise_multiplier=0.0)
+        engine = DPEngine(cfg)
+        model = build_model()
+        x, y = self._make_batch(6)
+
+        per_sample = engine.compute_per_sample_gradients(model, x, y)
+        clipped, _, _ = engine.clip_per_sample_gradients(per_sample)
+        engine.privatize_gradients(model, per_sample, batch_size=6)
+
+        for name, param in model.named_parameters():
+            if name not in clipped:
+                continue
+            expected = clipped[name].sum(dim=0) / 6.0
+            assert torch.allclose(param.grad, expected, atol=1e-5), (
+                f"Gradient for {name} is not the mean of clipped per-sample grads"
+            )
+
+    def test_gaussian_epsilon_uses_opacus_rdp_accountant(self):
+        accountant = RDPAccountant()
+        for _ in range(10):
+            accountant.step(noise_multiplier=1.1, sample_rate=0.01)
+        expected = accountant.get_epsilon(delta=1e-5)
+
+        actual = _compute_epsilon_gaussian(10, 0.01, 1.1, 1e-5)
+        assert actual == pytest.approx(expected, rel=1e-9)
+
+    def test_record_steps_uses_rdp_accountant(self):
+        engine = DPEngine(DPConfig(delta=1e-5, noise_multiplier=1.1))
+        engine.record_steps(noise_multiplier=1.1, sample_rate=0.01, num_steps=10)
+
+        accountant = RDPAccountant()
+        for _ in range(10):
+            accountant.step(noise_multiplier=1.1, sample_rate=0.01)
+        expected = accountant.get_epsilon(delta=1e-5)
+
+        assert engine.budget.rdp_steps == 10
+        assert engine.cumulative_epsilon == pytest.approx(expected, rel=1e-9)
+        summary = engine.budget_summary()
+        assert summary["accountant"] == "RDP (Opacus)"
+        assert summary["rdp_steps"] == 10
+
+    def test_prepare_model_freezes_batchnorm(self):
+        engine = DPEngine()
+        model = build_model()
+        model.train()
+
+        engine.prepare_model(model)
+
+        batch_norms = [
+            module for module in model.modules()
+            if isinstance(module, nn.BatchNorm1d)
+        ]
+        assert batch_norms, "Test model should contain BatchNorm layers"
+        assert all(not module.training for module in batch_norms)
+
+
+# ===========================================================================
+# Client DP-SGD training smoke test (no server required)
+# ===========================================================================
+
+class TestClientDPSGD:
+
+    def test_local_train_uses_dp_sgd(self, monkeypatch, tmp_path):
+        from trustfed.client.node import ClientNode
+
+        data_cfg = DataConfig(
+            num_samples=300,
+            fraud_ratio=0.05,
+            dataset_path=str(tmp_path / "client_dp.parquet"),
+            seed=7,
+        )
+
+        monkeypatch.setattr(FL_CONFIG, "local_epochs", 1)
+        monkeypatch.setattr(FL_CONFIG, "batch_size", 16)
+        monkeypatch.setattr(
+            "trustfed.client.node.FederatedDataPartitioner",
+            lambda: FederatedDataPartitioner(cfg=data_cfg, num_clients=3),
+        )
+
+        node = ClientNode(client_id="bank_A", client_idx=0, name="Alpha Bank")
+        loss, accuracy, steps = node._local_train()
+
+        assert steps > 0, "DP-SGD should process at least one Poisson batch"
+        assert math.isfinite(loss), f"Non-finite loss: {loss}"
+        assert 0.0 <= accuracy <= 1.0
+        assert node._last_sample_rate > 0.0
+        assert 0.0 < node._last_sample_rate <= 1.0
+        assert node.dp_engine.budget.rdp_steps == 0, (
+            "Accounting should be recorded once per round, not per batch"
+        )
 
 
 # ===========================================================================

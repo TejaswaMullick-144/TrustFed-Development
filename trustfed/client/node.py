@@ -21,6 +21,7 @@ from typing import Optional
 import requests
 import torch
 import torch.nn as nn
+from opacus.data_loader import DPDataLoader
 from torch.optim import Adam
 
 from trustfed.config import FL_CONFIG, DP_CONFIG, DATA_CONFIG, SERVER_CONFIG
@@ -86,6 +87,13 @@ class ClientNode:
             batch_size=FL_CONFIG.batch_size,
             use_weighted_sampler=False,
             shuffle=True,
+        )
+
+        # Sampling rate for RDP accounting. The client's DPDataLoader uses
+        # Poisson sampling with exactly this q.
+        self._last_sample_rate = min(
+            1.0,
+            FL_CONFIG.batch_size / max(len(self.train_ds), 1),
         )
 
         logger.info(
@@ -160,14 +168,38 @@ class ClientNode:
 
     def _local_train(self) -> tuple[float, float, int]:
         """
-        Train the local model for ``local_epochs`` epochs.
+        Train the local model for ``local_epochs`` epochs using DP-SGD.
 
-        Returns (avg_loss, accuracy, total_steps)
+        Per-example gradients are clipped and noised before each optimizer
+        step.  Batches are drawn with Opacus' Poisson sampler so the RDP
+        accountant's sampling assumption (q = batch_size / dataset_size)
+        matches the actual mechanism.
+
+        Returns (avg_loss, accuracy, total_steps).
         """
         self.model.train()
+        # BatchNorm is frozen in eval mode: it couples examples within a batch
+        # and makes per-sample gradients ill-defined.
+        self.dp_engine.prepare_model(self.model)
+
         pos_weight = self.train_ds.pos_weight()
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
         optimizer = Adam(self.model.parameters(), lr=FL_CONFIG.learning_rate)
+
+        # Poisson sampling for valid DP-SGD amplification accounting.
+        # q = batch_size / dataset_size is the exact rate used by the sampler.
+        sample_rate = min(
+            1.0,
+            FL_CONFIG.batch_size / max(len(self.train_ds), 1),
+        )
+        dp_loader = DPDataLoader(
+            dataset=self.train_loader.dataset,
+            sample_rate=sample_rate,
+            collate_fn=self.train_loader.collate_fn,
+            num_workers=self.train_loader.num_workers,
+            pin_memory=self.train_loader.pin_memory,
+        )
+        self._last_sample_rate = sample_rate
 
         total_loss = 0.0
         correct = 0
@@ -175,29 +207,36 @@ class ClientNode:
         num_steps = 0
 
         for epoch in range(FL_CONFIG.local_epochs):
-            for X_batch, y_batch in self.train_loader:
-                if X_batch.size(0) < 2:
+            for X_batch, y_batch in dp_loader:
+                # Every Poisson draw consumes privacy budget, including empty
+                # batches.  Empty batches produce no optimizer update.
+                num_steps += 1
+                batch_size = int(X_batch.size(0))
+                if batch_size == 0:
                     continue
-                optimizer.zero_grad()
-                logits = self.model(X_batch)
-                loss = criterion(logits, y_batch)
-                loss.backward()
 
-                # ----- DP: clip gradients -----
-                pre_clip_norm = self.dp_engine.clip_gradients(self.model)
+                optimizer.zero_grad(set_to_none=True)
 
-                # ----- DP: inject noise calibrated to batch sensitivity C/B -----
-                self.dp_engine.add_noise(self.model, batch_size=len(X_batch))
+                # DP-SGD: per-example grads -> clip -> sum -> noise -> / B.
+                per_sample_grads = self.dp_engine.compute_per_sample_gradients(
+                    self.model, X_batch, y_batch, criterion
+                )
+                self.dp_engine.privatize_gradients(
+                    self.model, per_sample_grads, batch_size=batch_size
+                )
 
                 optimizer.step()
 
-                total_loss += loss.item()
-                preds = (torch.sigmoid(logits) >= 0.5).float()
-                correct += (preds == y_batch).sum().item()
-                total += len(y_batch)
-                num_steps += 1
+                with torch.no_grad():
+                    logits = self.model(X_batch)
+                    loss = criterion(logits, y_batch)
+                    preds = (torch.sigmoid(logits) >= 0.5).float()
+                    correct += (preds == y_batch).sum().item()
 
-        avg_loss = total_loss / max(num_steps, 1)
+                total_loss += loss.item()
+                total += batch_size
+
+        avg_loss = total_loss / max(total, 1)
         accuracy = correct / max(total, 1)
         return avg_loss, accuracy, num_steps
 
@@ -272,14 +311,25 @@ class ClientNode:
         # 2. Local training with DP
         local_loss, local_acc, num_steps = self._local_train()
 
-        # 3. Compute and record DP budget spent in this round
+        # 3. Compute and record DP budget spent in this round.
+        #    Use the actual Poisson sampling rate and number of DP-SGD steps.
+        effective_batch = max(
+            1, int(round(self._last_sample_rate * len(self.train_ds)))
+        )
         eps_round = self.dp_engine.compute_round_epsilon(
             dataset_size=len(self.train_ds),
-            batch_size=FL_CONFIG.batch_size,
+            batch_size=effective_batch,
             num_steps=num_steps,
         )
-        self.dp_engine.record_round(eps_round)
-        cumulative_eps = self.dp_engine.budget.cumulative_epsilon
+        if DP_CONFIG.mechanism == "gaussian":
+            self.dp_engine.record_steps(
+                noise_multiplier=DP_CONFIG.noise_multiplier,
+                sample_rate=self._last_sample_rate,
+                num_steps=num_steps,
+            )
+        else:
+            self.dp_engine.record_round(eps_round)
+        cumulative_eps = self.dp_engine.cumulative_epsilon
 
         logger.info(
             "[%s] Round %d trained | loss=%.4f acc=%.4f ε_round=%.4f ε_total=%.4f",
